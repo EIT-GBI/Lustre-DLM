@@ -1,189 +1,232 @@
+"""Exercise placement and cleanup through the real launcher with fake roles."""
+
+import json
 import os
-import stat
+import shutil
 import subprocess
 import sys
-import textwrap
+import time
 from pathlib import Path
 
+import pytest
 
-LAUNCHER = Path(__file__).parents[1] / "stat_srun"
+
+PROJECT = Path(__file__).resolve().parents[1]
+
+# The scheduler only places the two steps. The head and worker supervisors
+# execute unchanged. Stand-ins for qpipe and NSM make failure timing repeatable.
+STAND_IN = r'''#!/usr/bin/env python3
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+log = Path(os.environ["FAKE_LOG"])
 
 
-def fake_slurm(tmp_path: Path) -> tuple[Path, Path]:
+def event(kind, role, *details):
+    with log.open("a") as out:
+        print(json.dumps([kind, role, *details]), file=out)
+
+
+if tool == "scontrol":
+    print(os.environ["FAKE_NODES"].replace(" ", "\n"))
+    sys.exit(0)
+if tool == "srun":
+    start = args.index(os.environ["LUSTRE_DLM_PYTHON"])
+    event("step", args[start + 2], args[:start])
+    os.execv(args[start], args[start:])
+
+
+role = tool if tool == "orchestrator" else args[0]
+
+
+def stop(_signum, _frame):
+    event("term", role)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, stop)
+if role == "status":
+    clients = int(Path(os.environ["CLAIMED"]).exists())
+    if Path(os.environ["LOST"]).exists():
+        clients = 0
+    print(json.dumps({
+        "bound": "127.0.0.1:12345",
+        "counts": {"services": 3, "clients": clients}
+    }))
+    sys.exit(0)
+if role == "store":
+    print("127.0.0.1:23456")
+    sys.exit(0)
+
+event("start", role, args, os.getpid())
+if role == "listen":
+    print("nsm: admin listener on http://127.0.0.1:34567", file=sys.stderr)
+elif role == "orchestrator":
+    print("Orchestrator control listening on 127.0.0.1:23456", file=sys.stderr)
+elif role == "claim":
+    Path(os.environ["CLAIMED"]).touch()
+    print("127.0.0.1:23456", flush=True)
+elif role in ("coordinator", "collect", "worker"):
+    # Wait for every role before injecting a failure or simulating completion.
+    while True:
+        rows = map(json.loads, log.read_text().splitlines())
+        roles = {row[1] for row in rows if row[0] == "start"}
+        if {"coordinator", "collect", "worker"} <= roles:
+            break
+        time.sleep(0.01)
+    if role == "coordinator" and os.environ.get("LOSE_CLAIM"):
+        rows = map(json.loads, log.read_text().splitlines())
+        claim = next(row[3] for row in rows if row[:2] == ["start", "claim"])
+        os.kill(claim, signal.SIGSTOP)
+        Path(os.environ["LOST"]).touch()
+    if role != "worker" or os.environ.get("WORKER_STATUS"):
+        time.sleep(float(os.environ.get(role.upper() + "_DELAY", "0.1")))
+        code = int(os.environ.get(role.upper() + "_STATUS", "0"))
+        if role == "collect" and code == 0:
+            Path(os.environ["COLLECT_MARKER"]).touch()
+        sys.exit(code)
+while True:
+    signal.pause()
+'''
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    project = tmp_path / "project with spaces"
+    pipeline = project / "pipelines"
+    pipeline.mkdir(parents=True)
+    shutil.copy(PROJECT / "stat_srun", project)
+    shutil.copy(PROJECT / "pipelines" / "launch_stat.py", pipeline)
+    (pipeline / "stat.py").write_text(STAND_IN)
+
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "scontrol").write_text("#!/bin/sh\nfor node in ${FAKE_NODES:-fake-node}; do printf '%s\\n' \"$node\"; done\n")
-    (bin_dir / "srun").write_text(textwrap.dedent("""
-        #!/usr/bin/env python3
-        import os, signal, sys, time
+    python = bin_dir / "python"
+    python.symlink_to(sys.executable)
+    for tool in ("scontrol", "srun", "orchestrator", "nsm"):
+        executable = bin_dir / tool
+        executable.write_text(STAND_IN)
+        executable.chmod(0o755)
 
-        role = next((x for x in sys.argv if x in ('bus', 'worker', 'collect', 'coordinator')), 'unknown')
-        log = os.environ['FAKE_LOG']
-        with open(log, 'a') as stream:
-            stream.write('start:' + role + '\\n')
-            stream.write('args:' + role + ':' + ' '.join(sys.argv[1:sys.argv.index(role) - 1]) + '\\n')
-
-        def stop(signum, frame):
-            with open(log, 'a') as stream:
-                stream.write('term:' + role + '\\n')
-            raise SystemExit(143)
-
-        signal.signal(signal.SIGTERM, stop)
-        status = int(os.environ.get(role.upper() + '_STATUS', '0'))
-        if role == 'coordinator':
-            time.sleep(float(os.environ.get('COORD_DELAY', '0.1')))
-            raise SystemExit(status)
-        if role == 'collect':
-            time.sleep(float(os.environ.get('COLLECT_DELAY', '0.1')))
-            if status == 0:
-                with open(os.environ['COLLECT_MARKER'], 'w') as stream:
-                    stream.write('complete')
-            raise SystemExit(status)
-        if status:
-            raise SystemExit(status)
-        while True:
-            time.sleep(0.05)
-    """).lstrip())
-    for executable in bin_dir.iterdir():
-        executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
-    return bin_dir, bin_dir / "srun"
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "allocation")
+    monkeypatch.setenv("LUSTRE_DLM_PYTHON", str(python))
+    monkeypatch.setenv("FAKE_NODES", "127.0.0.1")
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "events"))
+    monkeypatch.setenv("CLAIMED", str(tmp_path / "claim"))
+    monkeypatch.setenv("LOST", str(tmp_path / "lost"))
+    monkeypatch.setenv("COLLECT_MARKER", str(tmp_path / "collected"))
+    monkeypatch.setenv("COLLECT_DELAY", "0.5")
+    return [str(project / "stat_srun"), f"--prefix={tmp_path}", "--outfile=/dev/null"]
 
 
-def invoke(tmp_path: Path, *, coordinator_status: int = 0, collector_status: int = 0, worker_status: int = 0, python: str | None = None, nodes: str = "fake-node", coordinator_delay: str = "0.1", extra_env: dict | None = None) -> tuple[subprocess.CompletedProcess, Path]:
-    bin_dir, _ = fake_slurm(tmp_path)
-    log = tmp_path / "events.log"
-    marker = tmp_path / "collector.done"
-    env = os.environ.copy()
-    env.update({
-        "PATH": f"{bin_dir}:{env['PATH']}",
-        "SLURM_JOB_NODELIST": "fake-node",
-        "FAKE_LOG": str(log),
-        "COLLECT_MARKER": str(marker),
-        "COORDINATOR_STATUS": str(coordinator_status),
-        "COLLECT_STATUS": str(collector_status),
-        "WORKER_STATUS": str(worker_status),
-        "COLLECT_DELAY": "0.5",
-        "FAKE_NODES": nodes,
-        "COORD_DELAY": coordinator_delay,
-        **(extra_env or {}),
-    })
-    if python is not None:
-        env["LUSTRE_DLM_PYTHON"] = python
-    result = subprocess.run(
-        [str(LAUNCHER), f"--prefix={tmp_path}", "--outfile=/dev/null"],
-        env=env, text=True, capture_output=True, timeout=5,
-    )
-    return result, log
+def run(argv):
+    return subprocess.run(argv, text=True, capture_output=True, timeout=15)
 
 
-def test_rejects_missing_production_interpreter(tmp_path: Path):
-    result, _ = invoke(tmp_path, python=str(tmp_path / "missing-python"))
+def events(tmp_path):
+    log = tmp_path / "events"
+    return [json.loads(s) for s in log.read_text().splitlines()] if log.exists() else []
+
+
+def stopped(tmp_path):
+    return {row[1] for row in events(tmp_path) if row[0] == "term"}
+
+
+def test_rejects_missing_production_interpreter(site, monkeypatch, tmp_path):
+    monkeypatch.setenv("LUSTRE_DLM_PYTHON", str(tmp_path / "missing"))
+    result = run(site)
     assert result.returncode == 2
     assert "absolute executable" in result.stderr
 
 
-def test_waits_for_collector_and_cleans_owned_services(tmp_path: Path):
-    result, log = invoke(tmp_path)
+def test_waits_for_collector_and_cleans_owned_services(site, tmp_path):
+    result = run(site)
     assert result.returncode == 0, result.stderr
-    events = log.read_text().splitlines()
-    assert "start:coordinator" in events
-    assert (tmp_path / "collector.done").read_text() == "complete"
-    assert "term:coordinator" not in events
-    assert "term:collect" not in events
-    assert "term:bus" in events
-    assert "term:worker" in events
+    assert (tmp_path / "collected").exists()
+    assert {"listen", "publish", "claim", "orchestrator", "worker"} <= stopped(tmp_path)
+    assert not {"coordinator", "collect"} & stopped(tmp_path)
+    coord = next(e[2] for e in events(tmp_path) if e[:2] == ["start", "coordinator"])
+    assert float(coord[coord.index("--task-timeout") + 1]) == 21600
+    assert int(coord[coord.index("--in-flight") + 1]) == 1_000_000
 
 
-def test_coordinator_failure_is_returned_and_services_are_cleaned(tmp_path: Path):
-    result, log = invoke(tmp_path, coordinator_status=17)
-    assert result.returncode == 17
-    events = log.read_text().splitlines()
-    assert "term:bus" in events
-    assert "term:worker" in events
-    assert "term:collect" in events
-    assert not (tmp_path / "collector.done").exists()
+@pytest.mark.parametrize(("role", "code"), [
+    ("coordinator", 17), ("collect", 19), ("worker", 23)
+])
+def test_role_failure_is_returned(site, tmp_path, monkeypatch, role, code):
+    monkeypatch.setenv(role.upper() + "_STATUS", str(code))
+    monkeypatch.setenv("COORDINATOR_DELAY", "0.1" if role == "coordinator" else "5")
+    monkeypatch.setenv("COLLECT_DELAY", "0.1" if role == "collect" else "5")
+    result = run(site)
+    assert result.returncode == code, result.stderr
+    assert {"listen", "publish", "orchestrator"} <= stopped(tmp_path)
+    assert not (tmp_path / "collected").exists()
 
 
-def test_collector_failure_is_returned_and_services_are_cleaned(tmp_path: Path):
-    result, log = invoke(tmp_path, collector_status=19)
-    assert result.returncode == 19
-    events = log.read_text().splitlines()
-    assert "term:bus" in events
-    assert "term:worker" in events
+def test_sigterm_cleans_only_owned_jobs(site, tmp_path):
+    env = dict(os.environ, COORDINATOR_DELAY="20", COLLECT_DELAY="20")
+    with subprocess.Popen([
+        sys.executable, "-c", "import time\ntime.sleep(30)"
+    ]) as sentinel:
+        process = subprocess.Popen(site, env=env)
+        try:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                live = {row[1] for row in events(tmp_path) if row[0] == "start"}
+                if {"worker", "collect", "coordinator"} <= live:
+                    break
+                time.sleep(0.02)
+            process.terminate()
+            assert process.wait(timeout=8) == 143
+            assert sentinel.poll() is None
+            assert {"listen", "publish", "claim", "orchestrator",
+                    "worker", "collect", "coordinator"} <= stopped(tmp_path)
+        finally:
+            sentinel.terminate()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
 
 
-def test_early_worker_failure_is_returned(tmp_path: Path):
-    # The coordinator must still be running when the worker fails.
-    result, log = invoke(tmp_path, worker_status=23, coordinator_delay="3")
-    assert result.returncode == 23
-    events = log.read_text().splitlines()
-    assert "term:bus" in events
-    assert "term:coordinator" in events
-    assert "term:collect" in events
-
-
-def test_sigterm_cleans_owned_jobs_but_not_unrelated_process(tmp_path: Path):
-    bin_dir, _ = fake_slurm(tmp_path)
-    log = tmp_path / "events.log"
-    marker = tmp_path / "collector.done"
-    sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
-    env = os.environ.copy()
-    env.update({
-        "PATH": f"{bin_dir}:{env['PATH']}",
-        "SLURM_JOB_NODELIST": "fake-node",
-        "FAKE_LOG": str(log),
-        "COLLECT_MARKER": str(marker),
-        "COORD_DELAY": "10",
-        "COLLECT_DELAY": "10",
-    })
-    process = subprocess.Popen(
-        [str(LAUNCHER), f"--prefix={tmp_path}", "--outfile=/dev/null"],
-        env=env, text=True,
-    )
-    try:
-        for _ in range(100):
-            if log.exists() and "start:coordinator" in log.read_text():
-                break
-            import time
-            time.sleep(0.02)
-        process.terminate()
-        assert process.wait(timeout=5) == 143
-        assert sentinel.poll() is None
-        events = log.read_text().splitlines()
-        assert "term:bus" in events
-        assert "term:worker" in events
-        assert "term:collect" in events
-        assert "term:coordinator" in events
-    finally:
-        sentinel.terminate()
-        sentinel.wait(timeout=5)
-
-
-def test_single_node_allocation_runs_every_role_as_an_overlapping_step(tmp_path: Path):
-    result, log = invoke(tmp_path)
+@pytest.mark.parametrize("multi", [False, True])
+def test_slurm_only_places_head_and_workers(site, tmp_path, monkeypatch, multi):
+    monkeypatch.setenv("SLURM_JOB_CPUS_PER_NODE", "8(x2)" if multi else "1")
+    if multi:
+        monkeypatch.setenv("FAKE_NODES", "127.0.0.1 worker-node")
+    result = run(site)
     assert result.returncode == 0, result.stderr
-    events = log.read_text()
-    worker = next(line for line in events.splitlines() if line.startswith("args:worker:"))
-    assert "--overlap" in worker and "--exclude" not in worker
-    assert all("--overlap" in line for line in events.splitlines() if line.startswith("args:"))
+    steps = {row[1]: row[2] for row in events(tmp_path) if row[0] == "step"}
+    assert set(steps) == {"head", "worker"}
+    assert steps["head"][-2:] == ["-w", "127.0.0.1"]
+    assert steps["head"][steps["head"].index("-c") + 1] == ("3" if multi else "1")
+    if multi:
+        assert "--exact" in steps["worker"] and "--exclude" in steps["worker"]
+    else:
+        assert all("--overlap" in args for args in steps.values())
+        assert "--exclude" not in steps["worker"]
 
 
-def test_multi_node_allocation_keeps_workers_off_the_head_node(tmp_path: Path):
-    result, log = invoke(tmp_path, nodes="head-node worker-node")
-    assert result.returncode == 0, result.stderr
-    worker = next(line for line in log.read_text().splitlines() if line.startswith("args:worker:"))
-    assert "--exact" in worker and "--exclude head-node" in worker
-
-
-def test_coordinator_gets_a_long_task_timeout(tmp_path: Path):
-    result, log = invoke(tmp_path)
-    assert result.returncode == 0, result.stderr
-    full = (Path(__file__).parents[1] / "stat_srun").read_text()
-    assert '--task-timeout "${LUSTRE_DLM_TASK_TIMEOUT:-21600}"' in full
-
-
-def test_collector_that_never_finishes_fails_closed_after_the_grace(tmp_path: Path):
-    result, log = invoke(tmp_path, extra_env={"COLLECT_DELAY": "30", "LUSTRE_DLM_COLLECT_GRACE": "1"})
-    assert result.returncode != 0
+def test_collector_that_never_finishes_fails_closed(site, tmp_path, monkeypatch):
+    monkeypatch.setenv("COLLECT_DELAY", "30")
+    monkeypatch.setenv("LUSTRE_DLM_COLLECT_GRACE", "0.2")
+    result = run(site)
+    assert result.returncode == 124, result.stderr
     assert "collector did not finish" in result.stderr
-    assert "term:collect" in log.read_text().splitlines()
+    assert "collect" in stopped(tmp_path)
+
+
+def test_lost_nsm_worker_claim_fails_a_live_scan(site, tmp_path, monkeypatch):
+    monkeypatch.setenv("COORDINATOR_DELAY", "20")
+    monkeypatch.setenv("COLLECT_DELAY", "20")
+    monkeypatch.setenv("LOSE_CLAIM", "1")
+    result = run(site)
+    assert result.returncode != 0
+    assert "NSM lost a worker heartbeat" in result.stderr
+    assert {"claim", "worker", "collect", "coordinator"} <= stopped(tmp_path)

@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Set up the project environment and install its pinned NSM binary."""
+
+import argparse
+import hashlib
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent
+VERSION = "0.1.1"
+RELEASE = f"https://github.com/JBlaschke/nsm_rs/releases/download/v{VERSION}"
+# Static Linux builds also run on older cluster images.
+DIGESTS = {
+    "aarch64-apple-darwin": "295421c6a8dcebe9ba5b6776a08cf4f597fc38154143f4187d55f195553ffa84",
+    "x86_64-apple-darwin": "ac03776581efa7670f48ae0c64332e36c005640c1b8c42827e3cb5153c276687",
+    "aarch64-unknown-linux-musl": "5d48a0daa5e03408cccd6f65c9cd10d7ba92f6d4012de643a8d1d38b18fee4eb",
+    "x86_64-unknown-linux-musl": "22064d8094285ce06dac3151ffd615831922b4d01ceed0c2e03284ccefe28579",
+}
+
+
+def install():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--python", help="Python interpreter or version for uv")
+    parser.add_argument("--extra", choices=["usage"], help="optional dependencies")
+    args = parser.parse_args()
+    uv_options = []
+    if args.python:
+        uv_options.extend(["--python", args.python])
+    if args.extra:
+        uv_options.extend(["--extra", args.extra])
+
+    arch = platform.machine().lower()
+    if arch == "arm64":
+        arch = "aarch64"
+    system = {"Darwin": "apple-darwin", "Linux": "unknown-linux-musl"}
+    target = f"{arch}-{system.get(platform.system(), platform.system())}"
+    if target not in DIGESTS:
+        raise ValueError(f"no pinned NSM binary for {target}")
+
+    python = subprocess.check_output([
+        "uv", "run", "--project", str(ROOT), "--frozen", *uv_options,
+        "python", "-c", "import sys\nprint(sys.executable)"
+    ]).decode().strip()
+    dest = Path(python).parent / "nsm"
+    if dest.is_file() and os.access(dest, os.X_OK):
+        version = subprocess.run([dest, "--version"], stdout=subprocess.PIPE)
+        expected = f"nsm {VERSION}".encode()
+        if version.returncode == 0 and version.stdout.strip() == expected:
+            print(f"{dest} is already at {VERSION}")
+            return
+
+    package = f"nsm-{VERSION}-{target}"
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        archive = Path(tmp) / f"{package}.tar.gz"
+        subprocess.run([
+            "curl", "--fail", "--location", "--silent", "--show-error",
+            "--retry", "3", "--output", archive, f"{RELEASE}/{archive.name}"
+        ], check=True)
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != DIGESTS[target]:
+            raise ValueError(f"SHA-256 mismatch for {archive.name}")
+        binary = Path(tmp) / "nsm"
+        with tarfile.open(archive, "r:gz") as bundle:
+            member = bundle.getmember(f"{package}/nsm")
+            if not member.isfile():
+                raise ValueError(f"missing executable in {archive.name}")
+            with bundle.extractfile(member) as source, binary.open("wb") as out:
+                shutil.copyfileobj(source, out)
+        binary.chmod(0o755)
+        subprocess.run([binary, "--version"], check=True)
+        binary.replace(dest)
+    print(f"Installed {dest}")
+
+
+if __name__ == "__main__":
+    try:
+        install()
+    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"setup: {exc}")

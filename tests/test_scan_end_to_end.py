@@ -1,14 +1,13 @@
 """Run the real launcher, qpipe roles and publisher on a small local tree.
 
-srun is replaced by a pass-through that drops its own options and runs the
-role command locally, so every role's real argument parser is exercised.
+srun starts the requested number of ranks on loopback, so every worker
+registers independently with the real broker.
 """
 
 import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import sqlite3
 import stat
@@ -20,14 +19,18 @@ import unittest
 
 PROJECT = Path(__file__).parents[1]
 def run(argv, env, timeout):
-    """Run a launcher in its own process group; a timeout kills every role."""
+    """On timeout, let the launcher terminate its owned steps and ranks."""
     process = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                start_new_session=True)
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=5)
         raise
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, argv, stdout, stderr)
@@ -36,25 +39,48 @@ def run(argv, env, timeout):
 
 HAVE_RUNTIME = (
     importlib.util.find_spec("qpipe") is not None
-    and importlib.util.find_spec("duckdb") is not None
     and (Path(sys.executable).parent / "orchestrator").exists()
+    and (Path(sys.executable).parent / "nsm").exists()
 )
+HAVE_USAGE = importlib.util.find_spec("duckdb") is not None
 
 
-@unittest.skipUnless(HAVE_RUNTIME, "needs the project environment with the usage extra")
+@unittest.skipUnless(HAVE_RUNTIME, "needs the stat environment installed by ./setup")
 class ScanEndToEnd(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.base = Path(self.temp.name).resolve()
         bin_dir = self.base / "bin"
         bin_dir.mkdir()
-        (bin_dir / "scontrol").write_text("#!/bin/sh\nprintf '%s\\n' 127.0.0.1\n")
+        (bin_dir / "scontrol").write_text(
+            f"#!{sys.executable}\nimport sys\nprint(*sys.argv[-1].split(','), sep='\\n')\n"
+        )
         (bin_dir / "srun").write_text(textwrap.dedent(f"""
             #!{sys.executable}
-            import os, sys
+            import os, signal, subprocess, sys
             argv = sys.argv[1:]
             start = argv.index({sys.executable!r})
-            os.execv(argv[start], argv[start:])
+            count = int(argv[argv.index("-n") + 1])
+            if count == 1:
+                os.execv(argv[start], argv[start:])
+
+            def stop(_signal, _frame):
+                sys.exit(143)
+
+            signal.signal(signal.SIGTERM, stop)
+            ranks = []
+            try:
+                for _ in range(count):
+                    ranks.append(subprocess.Popen(argv[start:]))
+                for rank in ranks:
+                    if code := rank.wait():
+                        sys.exit(code)
+            finally:
+                for rank in ranks:
+                    if rank.poll() is None:
+                        rank.terminate()
+                for rank in ranks:
+                    rank.wait(timeout=8)
         """).lstrip())
         for path in bin_dir.iterdir():
             path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -70,24 +96,49 @@ class ScanEndToEnd(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_local_workers_write_only_records_to_stdout(self):
+        root = self.base / "local tree"
+        (root / "empty").mkdir(parents=True)
+        (root / "input").write_bytes(b"123")
+        (root / "link").symlink_to("empty")
+        env = self.env.copy()
+        del env["SLURM_JOB_NODELIST"]
+        stdout, _ = run([
+            str(PROJECT / "stat"), f"--prefix={root}", "--process=2", "--threads=2"
+        ], env, 30)
+        records = [json.loads(line) for line in stdout.splitlines()]
+        self.assertCountEqual(
+            [r["path"] for r in records], [str(root), *map(str, root.iterdir())]
+        )
+        sizes = {r["name"]: r["st_size"] for r in records}
+        self.assertEqual(sizes["input"], 3)
+        self.assertEqual(sizes["link"], os.lstat(root / "link").st_size)
+
     def test_launcher_scans_every_entry(self):
         output = self.base / "scan.jsonl"
-        run([str(PROJECT / "stat_srun"), f"--prefix={self.root}",
-             f"--outfile={output}", "--threads=2"], self.env, 120)
-        paths = {json.loads(line)["path"] for line in output.read_text().splitlines()}
-        self.assertTrue({str(self.root / "notes.txt"), str(self.root / "results" / "a.bin"),
-                         str(self.root / "results" / "nested" / "b.bin")} <= paths)
+        env = dict(self.env, SLURM_JOB_NODELIST="127.0.0.1,worker-a,worker-b")
+        _, stderr = run([
+            str(PROJECT / "stat_srun"), f"--prefix={self.root}", f"--outfile={output}",
+            "--nodes=2", "--process=4", "--threads=2"
+        ], env, 45)
+        self.assertEqual(stderr.count(b"nsm: client registered as "), 4)
+        paths = [json.loads(line)["path"] for line in output.read_text().splitlines()]
+        self.assertCountEqual(paths, [str(self.root), *map(str, self.root.rglob("*"))])
 
     def test_two_collections_on_one_node_use_separate_pipes(self):
         outputs = [self.base / "a.jsonl", self.base / "b.jsonl"]
+        roots = [self.base / "first tree", self.base / "second tree"]
+        for root in roots:
+            root.mkdir()
+            (root / "file").touch()
         # Log to files: two chatty launchers on pipes read one after the other
         # would block on a full pipe buffer.
         logs = [(self.base / f"{output.stem}.log").open("wb") for output in outputs]
-        runs = [subprocess.Popen([str(PROJECT / "stat_srun"), f"--prefix={self.root}",
+        runs = [subprocess.Popen([str(PROJECT / "stat_srun"), f"--prefix={root}",
                                   f"--outfile={output}", "--threads=2"],
                                  env=self.env, stdout=subprocess.DEVNULL, stderr=log,
                                  start_new_session=True)
-                for output, log in zip(outputs, logs)]
+                for root, output, log in zip(roots, outputs, logs)]
         try:
             for launcher, log in zip(runs, logs):
                 launcher.wait(timeout=120)
@@ -97,10 +148,17 @@ class ScanEndToEnd(unittest.TestCase):
         finally:
             for launcher in runs:
                 if launcher.poll() is None:
-                    os.killpg(launcher.pid, signal.SIGKILL)
-        counts = [len(output.read_text().splitlines()) for output in outputs]
-        self.assertEqual(counts[0], counts[1])
+                    launcher.terminate()
+                    launcher.wait(timeout=15)
+            for log in logs:
+                log.close()
+        for root, output in zip(roots, outputs):
+            self.assertCountEqual(
+                [json.loads(line)["path"] for line in output.read_text().splitlines()],
+                [str(root), str(root / "file")]
+            )
 
+    @unittest.skipUnless(HAVE_USAGE, "needs the usage extra")
     def test_entrypoint_publishes_report_and_manifest(self):
         inventory = self.base / "inventory"
         report = self.base / "home" / ".gbi" / "usage.sqlite3"
@@ -145,6 +203,7 @@ class UnreadableDirectory(ScanEndToEnd):
         self.assertEqual(records[str(self.locked)]["code"], 13)
         self.assertNotIn(str(self.locked / "hidden.bin"), records)
 
+    @unittest.skipUnless(HAVE_USAGE, "needs the usage extra")
     def test_entrypoint_publishes_report_and_manifest(self):
         inventory = self.base / "inventory"
         report = self.base / "home" / ".gbi" / "usage.sqlite3"

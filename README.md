@@ -2,6 +2,48 @@
 
 Data Lifecycle Management Utilities for Lustre and FSS.
 
+## Scan a directory tree
+
+Run `./setup` once on the machine or shared cluster filesystem where the
+scanner will run. It uses `uv` to install the locked Python dependencies and
+`curl` to download NSM for Linux or macOS on x86-64 or ARM64. Setup checks
+the archive's SHA-256 and installs `nsm` beside the venv's Python and qpipe
+binaries. The checkout defaults to free-threaded Python 3.15. [NSM release](https://github.com/JBlaschke/nsm_rs/releases/tag/v0.1.1)
+
+Run a local scan with two worker processes and eight threads per worker. Both
+launchers write JSONL to stdout by default and diagnostics to stderr.
+
+```sh
+./setup
+./stat --prefix=/path/to/tree --process=2 --threads=8 --outfile=scan.jsonl
+```
+
+Inside a Slurm allocation, use `stat_srun`. This example uses three allocated
+nodes. One runs the broker, qpipe services, collector and coordinator. The
+other two run four workers in total. With a one-node allocation the head and
+worker steps share the node. The checkout, venv and scan root must be
+accessible at the same paths on the participating nodes.
+
+```sh
+./stat_srun --prefix=/mnt/lustre/project --outfile=scan.jsonl \
+    --nodes=2 --process=4 --threads=8
+```
+
+Each scan starts its own NSM broker. The head publishes the bound qpipe
+endpoints and waits for every worker to claim a work connection. Workers look
+up the completion and result pipes through NSM and exchange heartbeats with
+the broker during the scan. A lost worker claim while the work queue is open
+fails the scan. Local and single-node scans use loopback. Set
+`LUSTRE_DLM_NSM_INTERFACE` to the cluster interface name if the head hostname
+selects the wrong IPv4 network.
+
+The coordinator defaults to `--in-flight=1000000` and a six-hour directory
+task timeout. Set `--task-timeout=3600` for a one-hour retry interval.
+`LUSTRE_DLM_IN_FLIGHT` and `LUSTRE_DLM_TASK_TIMEOUT` set the flag defaults.
+The launcher waits for the collector to finish writing, allowing 600 seconds
+after the coordinator exits (`LUSTRE_DLM_COLLECT_GRACE`). A prebuilt environment
+can set `LUSTRE_DLM_PYTHON` to its absolute Python executable.
+
 ## Fast folder reports for GBI
 
 `gbi data usage` reads an indexed folder summary instead of walking Lustre or
@@ -80,12 +122,12 @@ PYTHONPATH=/path/to/GBI-Compute-Software-Modules/gbi/src/lib \
   python -m unittest discover -s tests -v
 ```
 
-`tests/test_scan_end_to_end.py` runs the real `stat_srun`, qpipe roles and
-publisher on a small local tree through a pass-through `srun`. It needs the
-project environment itself (not `uv run --with`, which hides `orchestrator`):
+`tests/test_scan_end_to_end.py` exercises local scans and the Slurm launcher
+on a small tree with real NSM and qpipe processes and a stand-in for `srun`.
+To include the publisher tests, use Python 3.14 with the locked DuckDB wheel.
 
 ```sh
-uv sync --frozen --extra usage
+./setup --python 3.14 --extra usage
 .venv/bin/python -m unittest tests.test_scan_end_to_end -v
 ```
 
@@ -116,11 +158,9 @@ this as each owner. For local development, `uv run --project . --extra usage
 python pipelines/run_usage.py ...` is equivalent; without `--extra usage`
 DuckDB is not installed and publication fails.
 
-Slurm resources: one node is enough for one owner. With a single-node
-allocation `stat_srun` runs the bus, collector, coordinator and workers as
-overlapping steps on that node; with more nodes, workers keep off the head
-node as before. The largest current owner (about 83 million entries) needed
-16 GiB and 1.5 hours to publish; request 48 GiB and at least 12 hours.
+One Slurm node is enough for one owner. The largest current owner (about
+83 million entries) needed 16 GiB and 1.5 hours to publish. Request 48 GiB
+and at least 12 hours.
 Temporary DuckDB and uv state use the job's worker-local `$TMPDIR`. DuckDB's managed
 memory is 40% of the job's `SLURM_MEM_PER_NODE` (512 MB outside Slurm);
 `LUSTRE_DLM_DUCKDB_MEMORY` overrides it.
