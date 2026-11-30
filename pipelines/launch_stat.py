@@ -240,7 +240,7 @@ def worker(children, broker, key, threads):
 
 
 def steps(args):
-    """Return head and worker placement, the head interface hint and fan-out."""
+    """Return the two step commands, broker host and total worker count."""
     if not args.slurm:
         return [], [], "127.0.0.1", args.process
 
@@ -248,24 +248,39 @@ def steps(args):
     if not nodelist:
         raise ScanError("stat_srun requires a Slurm allocation (SLURM_JOB_NODELIST)", 2)
     hosts = subprocess.check_output(
-        ["scontrol", "show", "hostnames", nodelist], universal_newlines=True
+        ["scontrol", "show", "hostnames", nodelist], text=True
     ).splitlines()
-    if not hosts or args.nodes > max(1, len(hosts) - 1) or args.nodes > args.process:
-        raise ScanError("worker node count must fit the allocation and worker count", 2)
+    if not hosts:
+        raise ScanError("Slurm returned an empty node list", 2)
+    if args.nodes:
+        if args.nodes > len(hosts):
+            raise ScanError("--nodes must fit the Slurm allocation", 2)
+        hosts = hosts[:args.nodes]
+        if args.process and args.process < args.nodes:
+            raise ScanError("--process must allow at least one worker per selected node", 2)
+    elif args.process:
+        hosts = hosts[:args.process]
+
+    count = args.process or len(hosts) * (args.workers_per_node or 1)
+    per_node, extra = divmod(count, len(hosts))
+    # Slurm's arbitrary distribution takes one hostname per rank. Give any
+    # extra workers to the last nodes so the broker's node has the lower count.
+    rank_hosts = hosts * per_node
+    if extra:
+        rank_hosts.extend(hosts[-extra:])
+
     first = hosts[0]
-    shared = len(hosts) == 1
-    mode = "--overlap" if shared else "--exact"
-    # Sandpit groups the head roles on three CPUs. Smaller allocations also
-    # work. Slurm lists the first host's CPU count first, e.g. "8(x2),4".
+    # The head shares up to three CPUs with the workers. Slurm lists the
+    # first host's CPU count first, e.g. "8(x2),4".
     cpus = re.match(r"\d+", os.environ.get("SLURM_JOB_CPUS_PER_NODE", ""))
     head_cpus = ["-c", str(min(3, int(cpus[0])))] if cpus else []
-    head_step = ["srun", mode, "-N", "1", "-n", "1", *head_cpus, "-w", first]
+    head_step = ["srun", "--overlap", "-N", "1", "-n", "1", *head_cpus, "-w", first]
     worker_step = [
-        "srun", "--kill-on-bad-exit=1", mode, "-w" if shared else "--exclude", first,
-        "-N", str(args.nodes), "-n", str(args.process)
+        "srun", "--overlap", "--kill-on-bad-exit=1", "--distribution=arbitrary",
+        "-n", str(count), "-w", ",".join(rank_hosts)
     ]
-    host = "127.0.0.1" if shared else first
-    return head_step, worker_step, host, 1
+    host = "127.0.0.1" if len(hosts) == 1 else first
+    return head_step, worker_step, host, count
 
 
 def dispatch(children, args):
@@ -275,16 +290,16 @@ def dispatch(children, args):
         raise ScanError(
             "run ./setup or set LUSTRE_DLM_PYTHON to an absolute executable", 2
         )
-    head_step, worker_step, host, launches = steps(args)
+    head_step, worker_step, host, count = steps(args)
     key = secrets.token_hex(16)
     head_proc, broker = children.announced(
         "stat head", [
-            *head_step, python, str(HERE), "head", host, key, str(args.process),
+            *head_step, python, str(HERE), "head", host, key, str(count),
             args.prefix, args.outfile, str(args.task_timeout), str(args.in_flight),
             str(args.collect_grace)
         ], rb"^" + READY + ENDPOINT, service=False
     )
-    for _ in range(launches):
+    for _ in range(1 if args.slurm else count):
         children.start("stat worker", [
             *worker_step, python, str(HERE), "worker", broker, key, str(args.threads)
         ])
@@ -329,9 +344,24 @@ def launch(*, slurm):
     parser.add_argument("--prefix", required=True, help="root of the tree to scan")
     parser.add_argument("--outfile", default="-", help="JSONL destination (default stdout)")
     parser.add_argument("--threads", type=positive, default=8, help="threads per worker")
-    parser.add_argument("--process", type=positive, default=1, help="total worker processes")
     if slurm:
-        parser.add_argument("--nodes", type=positive, default=1, help="worker nodes")
+        parser.add_argument(
+            "--nodes", type=positive, metavar="N",
+            help="use the first N allocated nodes, including the coordinator's node"
+        )
+        workers = parser.add_mutually_exclusive_group()
+        workers.add_argument(
+            "--workers-per-node", type=positive, metavar="N",
+            help="worker processes on each selected node (default 1 per node)"
+        )
+        workers.add_argument(
+            "--process", type=positive, metavar="TOTAL",
+            help="total workers to spread evenly across the selected nodes"
+        )
+    else:
+        parser.add_argument(
+            "--process", type=positive, default=1, help="total worker processes (default 1)"
+        )
     parser.add_argument(
         "--in-flight", type=positive,
         default=os.environ.get("LUSTRE_DLM_IN_FLIGHT", "1000000"),

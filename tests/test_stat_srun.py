@@ -196,21 +196,33 @@ def test_sigterm_cleans_only_owned_jobs(site, tmp_path):
 
 
 @pytest.mark.parametrize("multi", [False, True])
-def test_slurm_only_places_head_and_workers(site, tmp_path, monkeypatch, multi):
+def test_one_selected_node_shares_both_steps(site, tmp_path, monkeypatch, multi):
     monkeypatch.setenv("SLURM_JOB_CPUS_PER_NODE", "8(x2)" if multi else "1")
-    if multi:
-        monkeypatch.setenv("FAKE_NODES", "127.0.0.1 worker-node")
-    result = run(site)
+    monkeypatch.setenv("FAKE_NODES", "node-a node-b" if multi else "node-a")
+    result = run([*site, "--nodes=1"])
     assert result.returncode == 0, result.stderr
     steps = {row[1]: row[2] for row in events(tmp_path) if row[0] == "step"}
     assert set(steps) == {"head", "worker"}
-    assert steps["head"][-2:] == ["-w", "127.0.0.1"]
+    for args in steps.values():
+        assert "--overlap" in args
+        assert args[args.index("-w") + 1] == "node-a"
     assert steps["head"][steps["head"].index("-c") + 1] == ("3" if multi else "1")
-    if multi:
-        assert "--exact" in steps["worker"] and "--exclude" in steps["worker"]
-    else:
-        assert all("--overlap" in args for args in steps.values())
-        assert "--exclude" not in steps["worker"]
+
+
+@pytest.mark.parametrize(("options", "message"), [
+    (["--nodes=3"], "must fit the Slurm allocation"),
+    (["--nodes=2", "--process=1"], "at least one worker per selected node"),
+    (["--process=2", "--workers-per-node=1"], "not allowed with argument"),
+    (["--workers-per-node=0"], "positive integer")
+])
+def test_invalid_placement_starts_no_steps(
+            site, tmp_path, monkeypatch, options, message
+        ):
+    monkeypatch.setenv("FAKE_NODES", "node-a node-b")
+    result = run([*site, *options])
+    assert result.returncode == 2, result.stderr
+    assert message in result.stderr
+    assert not events(tmp_path)
 
 
 def test_collector_that_never_finishes_fails_closed(site, tmp_path, monkeypatch):

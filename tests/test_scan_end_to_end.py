@@ -61,7 +61,14 @@ class ScanEndToEnd(unittest.TestCase):
             argv = sys.argv[1:]
             start = argv.index({sys.executable!r})
             count = int(argv[argv.index("-n") + 1])
+            hosts = argv[argv.index("-w") + 1].split(",")
+            role  = argv[start + 2]
+            if role == "worker":
+                assert "--distribution=arbitrary" in argv and "-N" not in argv
+            assert "--overlap" in argv and len(hosts) == count
+            print("srun", role, *hosts, file=sys.stderr, flush=True)
             if count == 1:
+                os.environ["SLURMD_NODENAME"] = hosts[0]
                 os.execv(argv[start], argv[start:])
 
             def stop(_signal, _frame):
@@ -70,8 +77,10 @@ class ScanEndToEnd(unittest.TestCase):
             signal.signal(signal.SIGTERM, stop)
             ranks = []
             try:
-                for _ in range(count):
-                    ranks.append(subprocess.Popen(argv[start:]))
+                for host in hosts:
+                    ranks.append(subprocess.Popen(
+                        argv[start:], env=dict(os.environ, SLURMD_NODENAME=host)
+                    ))
                 for rank in ranks:
                     if code := rank.wait():
                         sys.exit(code)
@@ -115,15 +124,37 @@ class ScanEndToEnd(unittest.TestCase):
         self.assertEqual(sizes["link"], os.lstat(root / "link").st_size)
 
     def test_launcher_scans_every_entry(self):
-        output = self.base / "scan.jsonl"
-        env = dict(self.env, SLURM_JOB_NODELIST="127.0.0.1,worker-a,worker-b")
-        _, stderr = run([
-            str(PROJECT / "stat_srun"), f"--prefix={self.root}", f"--outfile={output}",
-            "--nodes=2", "--process=4", "--threads=2"
-        ], env, 45)
-        self.assertEqual(stderr.count(b"nsm: client registered as "), 4)
-        paths = [json.loads(line)["path"] for line in output.read_text().splitlines()]
-        self.assertCountEqual(paths, [str(self.root), *map(str, self.root.rglob("*"))])
+        hosts = ["127.0.0.1", "worker-a", "worker-b"]
+        env = dict(self.env, SLURM_JOB_NODELIST=",".join(hosts))
+        expected_paths = [str(self.root), *map(str, self.root.rglob("*"))]
+        for options, counts in [
+            (["--workers-per-node=3"], [3, 3, 3]),
+            (["--nodes=2", "--process=5"], [2, 3, 0]),
+            (["--process=2"], [1, 1, 0]),
+            ([], [1, 1, 1])
+        ]:
+            with self.subTest(options=options):
+                count = sum(counts)
+                output = self.base / f"scan-{count}.jsonl"
+                _, stderr = run([
+                    str(PROJECT / "stat_srun"), f"--prefix={self.root}",
+                    f"--outfile={output}", "--threads=2", *options
+                ], env, 45)
+                head, workers = [
+                    line.split() for line in stderr.decode().splitlines()
+                    if line.startswith("srun ")
+                ]
+                self.assertEqual(head, ["srun", "head", hosts[0]])
+                self.assertEqual(workers[:2], ["srun", "worker"])
+                self.assertCountEqual(
+                    workers[2:],
+                    [host for host, n in zip(hosts, counts) for _ in range(n)]
+                )
+                self.assertEqual(stderr.count(b"nsm: client registered as "), count)
+                with output.open() as records:
+                    self.assertCountEqual(
+                        [json.loads(line)["path"] for line in records], expected_paths
+                    )
 
     def test_two_collections_on_one_node_use_separate_pipes(self):
         outputs = [self.base / "a.jsonl", self.base / "b.jsonl"]

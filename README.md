@@ -18,16 +18,27 @@ launchers write JSONL to stdout by default and diagnostics to stderr.
 ./stat --prefix=/path/to/tree --process=2 --threads=8 --outfile=scan.jsonl
 ```
 
-Inside a Slurm allocation, use `stat_srun`. This example uses three allocated
-nodes. One runs the broker, qpipe services, collector and coordinator. The
-other two run four workers in total. With a one-node allocation the head and
-worker steps share the node. The checkout, venv and scan root must be
-accessible at the same paths on the participating nodes.
+Inside a Slurm allocation, `stat_srun` runs workers on every allocated node
+by default. The first node also runs the NSM broker, qpipe services, collector
+and coordinator in an overlapping job step. On three allocated nodes this
+command starts nine workers, three on each node. The checkout, venv and scan
+root must be accessible at the same paths on those nodes.
 
 ```sh
 ./stat_srun --prefix=/mnt/lustre/project --outfile=scan.jsonl \
-    --nodes=2 --process=4 --threads=8
+    --workers-per-node=3 --threads=8
 ```
+
+The default is one worker per node. Use `--nodes=N` to select the first N
+nodes of the allocation, including the coordinator's node. To specify a total
+worker count, use `--process`. For example, `--nodes=3 --process=8` places
+two workers on the coordinator's node and three on each of the others. With
+fewer workers than allocated nodes, `--process` alone uses one node per worker.
+
+Size `--workers-per-node` and `--threads` together for the available memory.
+Each active directory scan can buffer up to a million subdirectory paths.
+Allow room on the first node for the coordinator's in-flight work and the
+collector as well.
 
 Each scan starts its own NSM broker. The head publishes the bound qpipe
 endpoints and waits for every worker to claim a work connection. Workers look
