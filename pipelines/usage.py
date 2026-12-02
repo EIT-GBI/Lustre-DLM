@@ -27,6 +27,7 @@ CREATE TABLE directories (
 
 
 def source_files(source: Path) -> list[Path]:
+    """Resolve a single inventory or the Parquet parts in a dataset directory."""
     if source.is_file() and source.suffix.lower() in {".parquet", ".jsonl"}:
         return [source]
     if source.is_dir():
@@ -37,6 +38,7 @@ def source_files(source: Path) -> list[Path]:
 
 
 def signatures(files):
+    """Capture file identity, size and modification time to detect input changes."""
     return [(str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
             for path in files for info in [path.stat()]]
 
@@ -54,6 +56,7 @@ def check_output(destination):
 
 
 def fss_metadata(path):
+    """Validate the caller's FSS measurement and map it to SQLite metadata keys."""
     if not path:
         return {}
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -80,13 +83,7 @@ def fss_metadata(path):
 
 
 def carried_fss_metadata(destination):
-    """Keep last week's FSS measurement when this week's lookup failed.
-
-    The scheduler could not read OCI this time, so the previous report's own
-    FSS values are copied forward unchanged (their observation time stays the
-    old one) and the failure is recorded, so the reader can say "lookup
-    failed, last known value N days old" instead of "not published".
-    """
+    """Date the failed lookup and retain the owner's last measurement and its date."""
     failed = {"fss_lookup_failed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     if not destination.exists():
         return failed
@@ -126,13 +123,7 @@ def select_inventory(source, root):
 
 
 def duckdb_memory_limit():
-    """DuckDB's managed-memory cap for this publication.
-
-    512 MB was enough for a Parquet input, but grouping tens of millions of
-    paths read from JSONL needs more (weekly run, 30 Sep: out of memory at
-    488 MiB). Inside Slurm use 40% of the job's memory, leaving the rest for
-    DuckDB's unmanaged allocations; LUSTRE_DLM_DUCKDB_MEMORY overrides.
-    """
+    """Default to 40% of Slurm memory with a 512 MB floor for DuckDB."""
     configured = os.environ.get("LUSTRE_DLM_DUCKDB_MEMORY", "").strip()
     if configured:
         return configured
@@ -143,16 +134,101 @@ def duckdb_memory_limit():
     return f"{max(512, job_mib * 2 // 5)}MB"
 
 
+def validate_rows(source):
+    """Reject invalid rows and return entry, byte and unreadable-directory counts."""
+    print("usage: validating completed inventory", file=sys.stderr, flush=True)
+    unreadable = source.execute(
+        f"SELECT count(*) FROM selected WHERE code = {errno.EACCES}"
+    ).fetchone()[0]
+    invalid = source.execute(f"""
+        SELECT count(*) FROM selected WHERE code IS NULL OR code NOT IN (0, {errno.EACCES})
+            OR st_size IS NULL OR st_size < 0
+            OR contains(path, '//') OR contains(path, '/./') OR contains(path, '/../')
+            OR ends_with(path, '/.') OR ends_with(path, '/..') OR ends_with(path, '/')
+    """).fetchone()[0]
+    if invalid:
+        raise ValueError(f"selected inventory has {invalid} failed or invalid entries")
+    count, total = source.execute(
+        "SELECT count(*), sum(st_size) FROM selected"
+    ).fetchone()
+    if not count:
+        raise ValueError("inventory contains no entries for the selected root")
+    return count, int(total), unreadable
+
+
+def write_parent_totals(db, source, root, scratch):
+    """Group entries by parent on scratch disk, then copy folder totals into SQLite."""
+    print("usage: finding directory paths", file=sys.stderr, flush=True)
+    grouped = str(Path(scratch) / "parents.parquet")
+    source.execute("""
+        COPY (
+            SELECT CASE WHEN path = $root THEN path
+                        ELSE regexp_replace(path, '/[^/]*$', '') END AS path,
+                   sum(st_size) AS size, count(*) AS entries
+            FROM selected GROUP BY 1
+        ) TO $output (FORMAT PARQUET)
+    """, {"root": root, "output": grouped})
+    source.read_parquet(grouped).create_view("parents")
+    cursor = source.execute("SELECT path, size, entries FROM parents")
+    print("usage: writing directory totals", file=sys.stderr, flush=True)
+    while batch := cursor.fetchmany(1000):
+        for directory, size, entries in batch:
+            relative = PurePosixPath(directory).relative_to(root).as_posix()
+            ensure_directory(db, relative)
+            db.execute(
+                "UPDATE directories SET apparent_bytes=apparent_bytes+?, "
+                "entries=entries+? WHERE path=?", (int(size), entries, relative)
+            )
+
+
+def assign_directory_metadata(db, source, root):
+    """Move a listed directory's own entry from its parent into its folder total."""
+    print("usage: assigning directory metadata", file=sys.stderr, flush=True)
+    cursor = source.execute("""
+        SELECT entry.path, entry.st_size
+        FROM selected entry JOIN parents parent ON entry.path = parent.path
+        WHERE entry.path <> ?
+    """, [root])
+    while batch := cursor.fetchmany(1000):
+        for directory, size in batch:
+            relative = PurePosixPath(directory).relative_to(root)
+            db.execute(
+                "UPDATE directories SET apparent_bytes=apparent_bytes+?, "
+                "entries=entries+1 WHERE path=?", (int(size), relative.as_posix())
+            )
+            db.execute(
+                "UPDATE directories SET apparent_bytes=apparent_bytes-?, "
+                "entries=entries-1 WHERE path=?", (int(size), relative.parent.as_posix())
+            )
+
+
+def roll_up_totals(db):
+    """Add each subtree to its parent after its own children have contributed."""
+    print("usage: rolling up folder totals", file=sys.stderr, flush=True)
+    paths = db.execute(
+        "SELECT path, parent_path FROM directories WHERE path <> '.' "
+        "ORDER BY length(path) DESC"
+    )
+    for path, parent in paths:
+        size, entries = db.execute(
+            "SELECT apparent_bytes, entries FROM directories WHERE path=?", (path,)
+        ).fetchone()
+        db.execute(
+            "UPDATE directories SET apparent_bytes=apparent_bytes+?, entries=entries+? "
+            "WHERE path=?", (size, entries, parent)
+        )
+
+
 def aggregate(db, files, root, scratch):
+    """Build subtree totals in SQLite and reconcile the root with the inventory."""
     try:
         import duckdb
     except ImportError as error:
         raise ValueError("install the optional producer dependency: duckdb") from error
-    # Only directory groups cross into Python. Larger grouping operations can
-    # spill into the private temporary directory instead of growing RAM.
-    with duckdb.connect(config={"threads": 1, "memory_limit": duckdb_memory_limit(),
-                                "preserve_insertion_order": False,
-                                "temp_directory": str(scratch)}) as source:
+    with duckdb.connect(config={
+        "threads": 1, "memory_limit": duckdb_memory_limit(),
+        "preserve_insertion_order": False, "temp_directory": str(scratch)
+    }) as source:
         names = [str(path) for path in files]
         if files[0].suffix.lower() == ".jsonl":
             source.read_json(names, format="newline_delimited", columns={
@@ -164,77 +240,20 @@ def aggregate(db, files, root, scratch):
         if not {"path", "st_size", "code"}.issubset(columns):
             raise ValueError("inventory needs path, st_size and code columns")
         select_inventory(source, root)
-        print("usage: validating completed inventory", file=sys.stderr, flush=True)
-        # EACCES: a directory the owner could not open; kept as an entry, but
-        # its contents are unknown, so the publication becomes partial.
-        unreadable = source.execute(
-            f"SELECT count(*) FROM selected WHERE code = {errno.EACCES}").fetchone()[0]
-        invalid = source.execute(f"""
-            SELECT count(*) FROM selected WHERE code IS NULL OR code NOT IN (0, {errno.EACCES})
-                OR st_size IS NULL OR st_size < 0
-                OR contains(path, '//') OR contains(path, '/./') OR contains(path, '/../')
-                OR ends_with(path, '/.') OR ends_with(path, '/..') OR ends_with(path, '/')
-        """).fetchone()[0]
-        if invalid:
-            raise ValueError(f"selected inventory has {invalid} failed or invalid entries")
-        count, total = source.execute("SELECT count(*), sum(st_size) FROM selected").fetchone()
-        if not count:
-            raise ValueError("inventory contains no entries for the selected root")
-        # First assign every entry to its parent (the root belongs to itself).
-        # Keep this grouping separate from the directory-metadata join below.
-        # Parquet streams the grouped output into private scratch storage.
-        print("usage: finding directory paths", file=sys.stderr, flush=True)
-        grouped = str(Path(scratch) / "parents.parquet")
-        source.execute("""
-            COPY (
-                SELECT CASE WHEN path = $root THEN path
-                            ELSE regexp_replace(path, '/[^/]*$', '') END AS path,
-                       sum(st_size) AS size, count(*) AS entries
-                FROM selected GROUP BY 1
-            ) TO $output (FORMAT PARQUET)
-        """, {"root": root, "output": grouped})
-        source.read_parquet(grouped).create_view("parents")
-        cursor = source.execute("SELECT path, size, entries FROM parents")
-        print("usage: writing directory totals", file=sys.stderr, flush=True)
-        while batch := cursor.fetchmany(1000):
-            for directory, size, entries in batch:
-                relative = PurePosixPath(directory).relative_to(root).as_posix()
-                ensure_directory(db, relative)
-                db.execute("UPDATE directories SET apparent_bytes=apparent_bytes+?, "
-                           "entries=entries+? WHERE path=?", (int(size), entries, relative))
-        # A listed path that is also a parent is a directory. Move its own
-        # metadata from its parent into that directory before subtree rollup.
-        # Empty directories remain indistinguishable from files in this schema.
-        print("usage: assigning directory metadata", file=sys.stderr, flush=True)
-        cursor = source.execute("""
-            SELECT entry.path, entry.st_size
-            FROM selected entry JOIN parents parent ON entry.path = parent.path
-            WHERE entry.path <> ?
-        """, [root])
-        while batch := cursor.fetchmany(1000):
-            for directory, size in batch:
-                relative = PurePosixPath(directory).relative_to(root)
-                db.execute("UPDATE directories SET apparent_bytes=apparent_bytes+?, "
-                           "entries=entries+1 WHERE path=?", (int(size), relative.as_posix()))
-                db.execute("UPDATE directories SET apparent_bytes=apparent_bytes-?, "
-                           "entries=entries-1 WHERE path=?", (int(size), relative.parent.as_posix()))
-    # Children always have longer paths than their parents. Read current totals
-    # after children contribute and add each subtree to its parent once.
-    print("usage: rolling up folder totals", file=sys.stderr, flush=True)
-    paths = db.execute("SELECT path, parent_path FROM directories WHERE path <> '.' "
-                       "ORDER BY length(path) DESC")
-    for path, parent in paths:
-        size, entries = db.execute("SELECT apparent_bytes, entries FROM directories WHERE path=?",
-                                   (path,)).fetchone()
-        db.execute("UPDATE directories SET apparent_bytes=apparent_bytes+?, entries=entries+? "
-                   "WHERE path=?", (size, entries, parent))
-    observed = db.execute("SELECT apparent_bytes, entries FROM directories WHERE path='.'").fetchone()
-    if observed != (int(total), count):
+        count, total, unreadable = validate_rows(source)
+        write_parent_totals(db, source, root, scratch)
+        assign_directory_metadata(db, source, root)
+    roll_up_totals(db)
+    observed = db.execute(
+        "SELECT apparent_bytes, entries FROM directories WHERE path='.'"
+    ).fetchone()
+    if observed != (total, count):
         raise ValueError("directory totals do not reconcile with the source")
-    return count, int(total), unreadable
+    return count, total, unreadable
 
 
 def publish(args):
+    """Build the report on scratch disk and replace the destination after validation."""
     temporary = None
     destination_temporary = None
     try:

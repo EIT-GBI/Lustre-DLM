@@ -1,202 +1,186 @@
 # Lustre-DLM
 
-Data Lifecycle Management Utilities for Lustre and FSS.
+Inventory a Lustre directory tree, summarize folder usage, or explore file
+timestamps in Jupyter.
+
+## How the stat pipeline works
+
+1. **Start the scan.** `./stat` runs locally. `./stat_srun` runs the same
+   pipeline across a Slurm allocation. The head process starts an NSM broker and
+   three qpipe queues. Workers use the broker to find the queues and send
+   heartbeats. Once every worker has connected, the coordinator puts the
+   root directory (`--prefix`) on the **work** queue.
+2. **Walk one directory per task.** A worker lists its assigned directory.
+   It sends child directory paths back in batches on the **completions**
+   queue, followed by the task outcome. The coordinator schedules those
+   children. Workers record symlinks encountered in a listing without
+   following them.
+3. **Record what was visible.** Workers send metadata for entries, including
+   the directory itself, on the **results** queue. Each row has `name`,
+   `path` and `code`. Successful rows (`0`) include apparent bytes
+   (`st_size`) and Unix timestamps in seconds for access (`st_atime`),
+   content modification (`st_mtime`) and metadata change (`st_ctime`).
+   An unreadable directory gets code `13` with its own metadata. Its
+   contents are unknown. A failed entry lookup gets code `1`. Entries that
+   disappear before inspection are skipped.
+4. **Finish the inventory.** The collector writes one JSON object per line to
+   stdout or `--outfile`. Workers run concurrently, so row order can vary.
+   A retried task can repeat rows it already emitted. A successful launcher
+   exit means the coordinator has finished and the collector has drained the
+   results queue.
+
+The publisher totals apparent bytes by folder in a [SQLite report](#fast-folder-reports-for-gbi).
+For timestamp analysis, `ProcessStat` writes successful rows to `code_0.arrow`
+for the [Jupyter notebooks](analysis/README.md).
 
 ## Scan a directory tree
 
-Run `./setup` once on the machine or shared cluster filesystem where the
-scanner will run. It uses `uv` to install the locked Python dependencies and
-`curl` to download NSM for Linux or macOS on x86-64 or ARM64. Setup checks
-the archive's SHA-256 and installs `nsm` beside the venv's Python and qpipe
-binaries. The checkout defaults to free-threaded Python 3.15. [NSM release](https://github.com/JBlaschke/nsm_rs/releases/tag/v0.1.1)
+Run setup once on the scanner host or shared filesystem. It uses `uv` for
+the locked Python dependencies and `curl` for the SHA-256-verified NSM binary
+(Linux or macOS, x86-64 or ARM64). The checkout defaults to free-threaded
+Python 3.15. [NSM release](https://github.com/JBlaschke/nsm_rs/releases/tag/v0.1.1)
 
-Run a local scan with two worker processes and eight threads per worker. Both
-launchers write JSONL to stdout by default and diagnostics to stderr.
+Scan locally with two worker processes and eight threads each. Diagnostics
+go to stderr.
 
 ```sh
 ./setup
 ./stat --prefix=/path/to/tree --process=2 --threads=8 --outfile=scan.jsonl
 ```
 
-Inside a Slurm allocation, `stat_srun` runs workers on every allocated node
-by default. The first node also runs the NSM broker, qpipe services, collector
-and coordinator in an overlapping job step. On three allocated nodes this
-command starts nine workers, three on each node. The checkout, venv and scan
-root must be accessible at the same paths on those nodes.
+Inside a three-node Slurm allocation, this starts nine workers. The first
+node also hosts the head in an overlapping job step. Every node needs the
+checkout, venv and scan root at the same paths.
 
 ```sh
 ./stat_srun --prefix=/mnt/lustre/project --outfile=scan.jsonl \
     --workers-per-node=3 --threads=8
 ```
 
-The default is one worker per node. Use `--nodes=N` to select the first N
-nodes of the allocation, including the coordinator's node. To specify a total
-worker count, use `--process`. For example, `--nodes=3 --process=8` places
-two workers on the coordinator's node and three on each of the others. With
-fewer workers than allocated nodes, `--process` alone uses one node per worker.
-
-Size `--workers-per-node` and `--threads` together for the available memory.
-Each active directory scan can buffer up to a million subdirectory paths.
-Allow room on the first node for the coordinator's in-flight work and the
-collector as well.
-
-Each scan starts its own NSM broker. The head publishes the bound qpipe
-endpoints and waits for every worker to claim a work connection. Workers look
-up the completion and result pipes through NSM and exchange heartbeats with
-the broker during the scan. A lost worker claim while the work queue is open
-fails the scan. Local and single-node scans use loopback. Set
-`LUSTRE_DLM_NSM_INTERFACE` to the cluster interface name if the head hostname
-selects the wrong IPv4 network.
-
-The coordinator defaults to `--in-flight=1000000` and a six-hour directory
-task timeout. Set `--task-timeout=3600` for a one-hour retry interval.
-`LUSTRE_DLM_IN_FLIGHT` and `LUSTRE_DLM_TASK_TIMEOUT` set the flag defaults.
-The launcher waits for the collector to finish writing, allowing 600 seconds
-after the coordinator exits (`LUSTRE_DLM_COLLECT_GRACE`). A prebuilt environment
-can set `LUSTRE_DLM_PYTHON` to its absolute Python executable.
+| Control | Meaning |
+| --- | --- |
+| `--nodes=N` | Use the first N allocated nodes. Slurm defaults to one worker on each allocated node. |
+| `--process=N` | Spread N workers across the selected nodes. With three nodes and eight workers the split is 2, 3, 3. If only `--process` is given, use at most N nodes. |
+| `--workers-per-node`, `--threads` | Size these together. Each active directory scan can buffer a million child paths. The head also needs space for queued work and the collector. |
+| `--in-flight`, `--task-timeout` | Limit outstanding tasks (default 1,000,000) and seconds before retry (21,600). Set defaults with `LUSTRE_DLM_IN_FLIGHT` and `LUSTRE_DLM_TASK_TIMEOUT`. |
+| `LUSTRE_DLM_COLLECT_GRACE` | Seconds allowed for the collector to drain after the coordinator exits (default 600). |
+| `LUSTRE_DLM_NSM_INTERFACE` | IPv4 interface for multi-node scans. Local and single-node scans use loopback. Losing a worker heartbeat while the work queue is open fails the scan. |
+| `LUSTRE_DLM_PYTHON` | Absolute Python executable for a prebuilt environment with the scan dependencies. |
 
 ## Fast folder reports for GBI
 
-`gbi data usage` reads an indexed folder summary instead of walking Lustre or
-parsing the full inventory on every request. `pipelines/usage.py` creates that
-summary from a **completed** scanner JSONL or Parquet inventory. It does not
-start a scan, install a schedule, change quotas, or tag project IDs.
-
-The publisher needs DuckDB (the optional `usage` dependency); the GBI reader
-uses Python's standard library. Run it as the user who will read the report:
-
-```sh
-python pipelines/usage.py \
-  --input /path/to/lustre_2026.09.20.4.parquet \
-  --root /mnt/lustre/users/alice \
-  --output /mnt/gbi-shared/home/alice/.gbi/usage.sqlite3 \
-  --completed --snapshot-at 2026-09-20T15:53:30Z
-```
-
-Use the original scan's timestamp, not the later conversion time. Parquet
-input can be one file or a dataset directory; an already partitioned user
-subset avoids reading other partitions. JSONL is supported directly when no
-conversion exists. Publication reads the input for validation and aggregation, so run a
-large publication on an allocated CPU worker. The command reports each
-publication phase while it runs. The owner-root selection is a
-DuckDB view over that input rather than a second materialized copy. Parent
-totals are grouped into private temporary Parquet, then directory metadata is
-assigned separately. This avoids combining a large join and grouping operation.
-Publication uses one DuckDB thread and does not preserve input row order.
-DuckDB's configured limit applies to its managed execution memory, while row-group
-decoding and the operating system can still add overhead. Grouping work can
-spill to the private temporary directory. The SQLite folder index is built
-after totals are complete, avoiding index rewrites during aggregation.
-The default output is
-`~/.gbi/usage.sqlite3`; GBI normally reads the same path in the user's FSS home.
-
-A scheduled scan can call this command **after** its coordinator and collector
-have completed successfully. `--completed` is that operator assertion, not a
-request to finish an active scan. Scheduling stays with the inventory owner.
-The publisher also checks source file identities, sizes and modification times
-before and after aggregation. Failed selected records, missing sizes, invalid
-paths, changing inputs and invalid timestamps leave the previous report intact.
-Set `TMPDIR` to a directory on the worker's local disk with room for the
-database and DuckDB spill files. Some clusters mount `/tmp` in RAM; check
-before using it for a large report. The report is built in that scratch
-directory, then the closed SQLite file is copied sequentially into a private
-destination temporary (0600) before it atomically replaces the previous report; the parent directory must be owned by the caller and not
-writable by others. Source files and their permissions stay unchanged.
-
-### What the numbers mean
-
-The scanner currently records raw `st_size` but no file type, allocated blocks
-or inode identity. Reports therefore show **apparent size** and **inventory
-entries**. Directory metadata and symlink lengths are included; hard links are
-counted per recorded path. These totals differ from live Lustre quota allocation.
-Folders are inferred from descendant paths; empty folders cannot be identified
-individually from this schema. The source snapshot date and publication date
-remain separate, and the CLI shows the snapshot's age.
-
-Only paths equal to the selected owner root or below its literal slash boundary
-are selected. No privileged service or new access grants are introduced.
-
-### Publication format (version 1)
-
-The SQLite `metadata(key, value)` table contains `schema_version`, `owner_uid`,
-canonical `root`, `status`, `complete_input`, source `snapshot_at`, and
-`published_at`, plus source path and aggregate counts. The publisher emits only
-complete snapshots. `directories(path, parent_path, apparent_bytes, entries)`
-holds relative directory paths; the root is `.` with an empty parent. Subtree
-sums include each recorded entry once. A parent/size index supports ranked
-folder queries without scanning inventory rows. GBI opens this database read-only.
-
-Fixture tests also exercise the GBI consumer when its library is on PYTHONPATH:
-
-```sh
-PYTHONPATH=/path/to/GBI-Compute-Software-Modules/gbi/src/lib \
-  python -m unittest discover -s tests -v
-```
-
-`tests/test_scan_end_to_end.py` exercises local scans and the Slurm launcher
-on a small tree with real NSM and qpipe processes and a stand-in for `srun`.
-To include the publisher tests, use Python 3.14 with the locked DuckDB wheel.
+`gbi data usage` reads an indexed SQLite summary. Run the publisher as the
+owner of the directory you want to summarize. It accepts scanner JSONL,
+a Parquet file, or a Parquet dataset directory. Supply the scan timestamp
+with its timezone. Pass `--completed` after the scanner exits successfully.
 
 ```sh
 ./setup --python 3.14 --extra usage
-.venv/bin/python -m unittest tests.test_scan_end_to_end -v
+.venv/bin/python pipelines/usage.py \
+    --input /path/to/lustre_2026.09.20.4.parquet \
+    --root /mnt/lustre/users/alice \
+    --output /mnt/gbi-shared/home/alice/.gbi/usage.sqlite3 \
+    --completed --snapshot-at 2026-09-20T15:53:30Z
 ```
+
+The default output is `~/.gbi/usage.sqlite3` in the owner's home. Only the
+publisher needs DuckDB. The GBI reader uses Python's standard library.
+
+### What a folder total includes
+
+Each inventory row contributes one entry and its apparent size in bytes.
+This includes directory metadata and symlink lengths. Hard links count once
+per recorded path. Live Lustre quotas measure allocated storage. The report
+infers folders from descendants, so an empty directory contributes to its
+parent's total but has no separate folder row.
+
+| Inventory under the selected root | Publication |
+| --- | --- |
+| All selected rows are valid and accessible | `complete` |
+| A directory has code 13 and valid metadata | `partial`. The directory counts, its descendants are unknown, and `unreadable_directories` counts such directories. |
+| Another failed row, missing size, invalid path, invalid timestamp, or changing input | Publication fails. Readers keep the previous report. |
+
+### How publication works
+
+1. DuckDB selects the root and paths below its slash boundary. It validates
+   the rows and groups them by immediate parent in temporary Parquet.
+2. The publisher assigns each known directory's metadata to that directory,
+   then adds subtree totals from children to parents. The root totals must
+   match the selected inventory before the folder index is built.
+3. SQLite closes the report on worker-local scratch. The publisher copies it
+   into a private file (0600) beside the destination, rechecks the source
+   files, then atomically replaces the report. The destination directory must
+   be caller-owned and writable only by its owner.
+
+For large inventories, publish on an allocated CPU worker. Point `TMPDIR` at
+local disk with room for the database and DuckDB spill files. Some clusters
+mount `/tmp` in RAM. DuckDB uses one thread and can read just the owner's
+partition if given that subset.
+
+**SQLite format, version 1.** `directories(path, parent_path, apparent_bytes,
+entries)` holds subtree totals. Paths are relative to the owner root, stored
+as `.` with an empty parent. A parent/size index supports ranked folder
+queries. `metadata(key, value)` holds the schema version, owner UID, root,
+source and totals. `status`, `complete_input` and `unreadable_directories`
+describe coverage. `snapshot_at` dates the scan. `published_at` dates the
+report. GBI opens it read-only.
 
 ## Schedule-ready collection
 
-`pipelines/run_usage.py` is the production boundary for one owner. Run it as
-that owner inside an allocated Slurm job; it calls the existing `stat_srun`
-collector, publishes only its completed JSONL, and writes `latest.json` only
-after the owner-scoped SQLite report succeeds.
-
-Production uses the pinned `lustre-dlm` Lmod module from
-[GBI-Compute-Software-Modules](https://github.com/EIT-GBI/GBI-Compute-Software-Modules).
-Each module version installs one release tag of this repository with the
-frozen `uv.lock` (including the `usage` extra) and a uv-managed Python, and
-provides `lustre-dlm-usage`, which sets `LUSTRE_DLM_PYTHON` and
-`LUSTRE_DLM_REVISION` before running this entrypoint:
+The weekly Prefect flow `storage-usage` in gbi-data-platform runs
+`pipelines/run_usage.py` for each owner inside a Slurm allocation. A pinned
+Lmod module provides the wrapper, its uv-managed Python, the locked
+dependencies, and the release revision. [GBI software modules](https://github.com/EIT-GBI/GBI-Compute-Software-Modules)
 
 ```sh
 /mnt/gbi-shared/software/lustre-dlm/0.2.7/bin/lustre-dlm-usage \
-  --root /mnt/lustre/users/OWNER \
-  --inventory-dir /mnt/lustre/users/OWNER/.gbi/inventory \
-  --output /mnt/gbi-shared/home/OWNER/.gbi/usage.sqlite3 \
-  --threads 16 --processes 2
+    --root /mnt/lustre/users/OWNER \
+    --inventory-dir /mnt/lustre/users/OWNER/.gbi/inventory \
+    --output /mnt/gbi-shared/home/OWNER/.gbi/usage.sqlite3 \
+    --threads 16 --processes 2
 ```
 
-The weekly Prefect flow `storage-usage` in gbi-data-platform submits exactly
-this as each owner. For local development, `uv run --project . --extra usage
-python pipelines/run_usage.py ...` is equivalent; without `--extra usage`
-DuckDB is not installed and publication fails.
+For development, use `.venv/bin/python pipelines/run_usage.py` with the same
+arguments after installing the `usage` extra. The production wrapper sets
+`LUSTRE_DLM_PYTHON` and `LUSTRE_DLM_REVISION`.
 
-One Slurm node is enough for one owner. The largest current owner (about
-83 million entries) needed 16 GiB and 1.5 hours to publish. Request 48 GiB
-and at least 12 hours.
-Temporary DuckDB and uv state use the job's worker-local `$TMPDIR`. DuckDB's managed
-memory is 40% of the job's `SLURM_MEM_PER_NODE` (512 MB outside Slurm);
-`LUSTRE_DLM_DUCKDB_MEMORY` overrides it.
+- **Collection.** A lock in the owner's private inventory directory (0700)
+  allows one run at a time. The scanner writes a temporary JSONL. After a
+  successful scan, the runner renames the inventory and publishes the report.
+- **Completion.** Only after publication succeeds does the runner replace
+  `latest.json` and prune older inventories. The manifest records paths,
+  timestamps, revision, report size and report totals. If the inventory
+  directory sits inside the scanned root, the next scan counts it.
+- **Sizing.** One owner with about 83 million entries needed 16 GiB and
+  1.5 hours to publish. The production guidance is one node, 48 GiB and at
+  least 12 hours. DuckDB's managed-memory budget defaults to 40% of
+  `SLURM_MEM_PER_NODE` with a 512 MB floor, or 512 MB outside Slurm.
+  `LUSTRE_DLM_DUCKDB_MEMORY` overrides it. Decoding and OS memory add overhead.
 
-When the site collector has produced an owner-scoped OCI measurement, pass
-`--fss-usage /path/to/owner.json`. The JSON contract is `owner_uid`,
-`used_bytes`, `observed_at`, optional `files` (OCI quota accounting has no file
-count), optional `limit_bytes`, and optional `source`. The publisher rejects foreign UIDs, negative counters, future or
-timezone-free observations, and control characters before replacing a report.
-OCI FSS reports logical data bytes and excludes snapshots. When the scheduler could not
-read OCI this week it passes `--fss-carry-forward` instead: the previous
-report's FSS values are kept unchanged (with their original observation time)
-and `fss_lookup_failed_at` records the failure.
+### Optional OCI FSS measurement
 
-An owner may not be able to open every directory under their root (for
-example a service-owned folder). The scanner records such a directory as one
-entry with code 13 (EACCES) instead of failing; the publisher keeps it, sets
-`unreadable_directories`, and publishes the report as `partial`, which
-`gbi data usage` shows. Any other scan or stat failure still fails the run.
+Pass `--fss-usage /path/to/owner.json` for a per-UID measurement of logical
+data bytes, excluding snapshots. The JSON requires `owner_uid`, `used_bytes`
+and `observed_at`. Optional fields are `files`, `limit_bytes` and `source`.
+The publisher checks the UID, nonnegative counters, source label and a
+timezone-aware observation time in the past or present.
 
-The inventory directory is caller-owned mode 0700. A non-blocking lock
-rejects overlapping collections. Scanner or publisher failure removes only the
-unfinished inventory and leaves the previous report and completion manifest
-untouched. After a successful publication only the newest completed JSONL is
-kept (older ones are removed; each can be many GB). Because the inventory
-lives under the owner's root, the next scan counts it in that owner's usage.
-`latest.json` records the snapshot time, paths, `LUSTRE_DLM_REVISION`, the
-report size and the report's own entry, byte and FSS observation metadata.
+If the lookup fails, pass `--fss-carry-forward`. When the previous report
+contains an owner-matched measurement, the publisher keeps its original
+values and observation time. `fss_lookup_failed_at` dates the failed lookup.
+
+## Verification
+
+The end-to-end tests use real NSM and qpipe processes with a local stand-in
+for Slurm. Run them after the setup command with the `usage` extra above.
+
+```sh
+.venv/bin/python -m unittest tests.test_scan_end_to_end -v
+```
+
+To include the GBI reader contract, point Python at its library.
+
+```sh
+PYTHONPATH=/path/to/GBI-Compute-Software-Modules/gbi/src/lib \
+    .venv/bin/python -m unittest discover -s tests -v
+```

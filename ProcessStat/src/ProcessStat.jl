@@ -1,25 +1,17 @@
 """
     ProcessStat
 
-Convert the JSONL written by `pipelines/stat.py` (one `os.stat` result per
-line) into one file per `code`, in an output directory:
+Convert a scanner JSONL inventory with `convert_file(infile, outdir)`.
 
-  * `code_0.arrow`    every line with `code == 0`, as an Arrow IPC file with
-                      the columns `name`, `path`, `st_size`, `st_atime`,
-                      `st_mtime`, `st_ctime` (`code` is constant, so omitted)
-  * `code_N.jsonl`    the raw lines of every other integer code `N`
-  * `unparsed.jsonl`  lines that are not JSON, have no integer `code`, or
-                      carry a code-0 record that is not decoded (see
-                      `sinkname` and `badsurrogate`)
+- `code_0.arrow` stores decoded successes in input order. Its columns are
+  `name`, `path`, `st_size`, `st_atime`, `st_mtime` and `st_ctime`.
+- `code_N.jsonl` keeps the rows for each other integer code.
+- `unparsed.jsonl` keeps undecodable rows, including invalid filename escapes.
 
-`convert_file` is the entry point; the knobs are documented at `settings`.
-
-# Pipeline
-
-W worker tasks each `read chunk -> parse -> Arrow-encode + zstd`, all in
-parallel; the calling task only puts the finished record-batch `Message`s,
-in chunk order, into the `Arrow.Writer`, whose own task writes the bytes and,
-on close, the footer.
+Workers parse chunks bounded by line endings. In parallel mode they also
+compress batches after the first. One writer preserves input order and writes
+the footer before the file is renamed. See `settings` for chunk and memory
+limits.
 """
 module ProcessStat
 
@@ -706,16 +698,35 @@ end
 # ---- driver --------------------------------------------------------------------------------------
 
 """
+Write the next Arrow batch and return its row count. The first batch establishes
+the schema. Later parallel batches arrive encoded and ready for the I/O task.
+"""
+function write_batch!(writer, payload, index, serial)
+    if index == 1 || serial
+        cols = payload::Columns
+        Arrow.write(writer, arrowcols(cols))
+        if index == 1
+            writer.firstcols[] = unpin(writer.firstcols[])  # Keep footer types.
+        end
+        return nrows(cols)
+    end
+
+    message, schema, rows = payload
+    schema == writer.schema[] || error(
+        "chunk $index: schema $schema != $(writer.schema[])"
+    )
+    put!(writer.msgs, message)
+    return rows
+end
+
+"""
     convert_file(infile, outdir; chunk_mb, inflight, window, encode)
 
-Convert the `stat.py` JSONL `infile` into `outdir/code_0.arrow` plus one
-`code_N.jsonl` per other code and `unparsed.jsonl` (the module docstring says
-what goes where). Outputs of an earlier run in `outdir` are removed first. The
-keywords are the knobs of `settings`.
-
-`infile` must be a regular file (chunks are read with `seek`). The Arrow file
-is written as `code_0.arrow.partial` and renamed once the footer is on disk,
-so a failed or killed run never leaves a footer-less file that looks finished.
+Convert a regular, seekable inventory file. Successful records go to
+`code_0.arrow`, other codes and undecodable rows to separate JSONL files.
+Each run replaces previous conversion outputs in `outdir`. The Arrow file
+has the suffix `.partial` until its footer and the side files are complete.
+See `settings` for keyword defaults.
 """
 convert_file(infile::AbstractString, outdir::AbstractString; kw...) = _convert(
     infile, outdir, settings(; kw...)
@@ -724,13 +735,10 @@ convert_file(infile::AbstractString, outdir::AbstractString; kw...) = _convert(
 """
     _convert(infile, outdir, cfg)
 
-The conversion behind `convert_file`, taking the resolved `cfg` of `settings`
-(the `@compile_workload` calls it with a hand-made one).
-
-Deadlock-freedom: chunks are claimed in order and only claimed-but-unwritten
-chunks hold tokens, so if chunk `next` is unclaimed a token is free; if all
-workers died, `results` is closed. `results` never blocks a worker (at most
-`window` chunks are alive), and `pending` ≤ window.
+Convert with the resolved settings in `cfg`. Workers claim chunks in order
+and hold one token until the writer accepts the chunk. That bounds both the
+result queue and the batches waiting for an earlier chunk. Closing the
+channels wakes blocked tasks on failure.
 """
 function _convert(infile::AbstractString, outdir::AbstractString, cfg)
     check_arrow()
@@ -775,9 +783,7 @@ function _convert(infile::AbstractString, outdir::AbstractString, cfg)
         Threads.nthreads()
     )
 
-    # Written under a temporary name and renamed once the footer is on disk, so
-    # a killed run (SIGTERM, OOM, ^C) never leaves a footer-less file that
-    # looks like a finished code_0.arrow.
+    # The final name becomes visible only after the footer and side files close.
     arrowfile = joinpath(outdir, "code_0.arrow")
     tmpfile   = arrowfile * ".partial"
     writer    = open(
@@ -793,7 +799,10 @@ function _convert(infile::AbstractString, outdir::AbstractString, cfg)
                 while true
                     take!(tokens) # blocks while `window` chunks are alive
                     i = Threads.atomic_add!(nexti, 1)
-                    i > nchunks && (put!(tokens, nothing); break)
+                    if i > nchunks
+                        put!(tokens, nothing)
+                        break
+                    end
                     r = ranges[i]
                     seek(io, first(r) - 1)
                     readbytes!(io, buf, length(r)) == length(r) || error(
@@ -813,7 +822,7 @@ function _convert(infile::AbstractString, outdir::AbstractString, cfg)
         end
     end
 
-    # early arrivals, never more than `window`
+    # Buffer early arrivals so the Arrow file follows input order.
     pending = Dict{Int,Any}()
     rows0   = 0
     t0      = time()
@@ -827,20 +836,7 @@ function _convert(infile::AbstractString, outdir::AbstractString, cfg)
                 pending[i] = p
             end
             p = pop!(pending, next)
-            if next == 1 || cfg.serial # public API path
-                Arrow.write(writer, arrowcols(p::Columns))
-                # the footer needs only the types
-                next == 1 && (writer.firstcols[] = unpin(writer.firstcols[]))
-                rows0 += nrows(p)
-            else
-                msg, sch, n = p
-                sch == writer.schema[] || error(
-                    "chunk $next: schema $sch != $(writer.schema[])"
-                )
-                # blocks while 2 are queued; throws if the IO task died
-                put!(writer.msgs, msg)
-                rows0 += n
-            end
+            rows0 += write_batch!(writer, p, next, cfg.serial)
             p = nothing
             put!(tokens, nothing)
             if time() - tlast > 0.5 || next == nchunks

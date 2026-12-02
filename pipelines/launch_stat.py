@@ -1,17 +1,9 @@
 """Launch a qpipe stat scan locally or in two steps of a Slurm allocation."""
 
-import argparse
-import json
-import math
-import os
-import re
-import secrets
-import signal
-import socket
-import subprocess
-import sys
-import threading
-import time
+import \
+    argparse, json, math, os, re, secrets, signal, socket, subprocess, sys, \
+    threading, time
+
 from concurrent.futures import Future
 from contextlib import suppress
 from pathlib import Path
@@ -26,6 +18,8 @@ READY = b"stat: NSM services ready at "
 
 
 class ScanError(Exception):
+    """A scan failure with the exit status to return to the caller."""
+
     def __init__(self, message, code=1):
         super().__init__(message)
         self.code = 128 - code if code < 0 else code or 1
@@ -41,7 +35,9 @@ class Children:
         self.groups = set()
 
     def start(self, name, argv, *, service=False, **options):
-        proc = subprocess.Popen(argv, start_new_session=self.group_steps, **options)
+        proc = subprocess.Popen(
+            argv, start_new_session=self.group_steps, **options
+        )
         if self.group_steps:
             self.groups.add(proc.pid)
         self.jobs.append((name, proc, service))
@@ -56,6 +52,7 @@ class Children:
                 os.killpg(proc.pid, signal.SIGKILL)
 
     def check(self):
+        """A failed child or an early service exit ends the scan."""
         for name, proc, service in self.jobs:
             code = proc.poll()
             if code is not None:
@@ -64,6 +61,7 @@ class Children:
                     raise ScanError(f"{name} exited with status {code}", code)
 
     def until(self, done, timeout=None, message="", interval=0.05):
+        """Wait for a condition while watching every child for failure."""
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             self.check()
@@ -124,6 +122,7 @@ class Children:
 
 
 def network_options(host, broker_port=None):
+    """Select loopback, the configured interface, or the route to the broker."""
     if host == "127.0.0.1":
         return ["--ip-version", "4", "-i", host]
     interface = os.environ.get("LUSTRE_DLM_NSM_INTERFACE")
@@ -143,43 +142,70 @@ def broker_status(admin):
     ))
 
 
-def head(
-            children, host, key, count, prefix, outfile,
-            task_timeout, in_flight, grace
-        ):
-    count = int(count)
-    network = network_options(host)
+def start_broker(children, network, count):
+    """Start NSM and return its admin address and worker-facing address."""
+    # One claim and one work registration per worker, plus the two shared pipes.
     parties = str(2 * count + 2)
     os.environ["NSM_ADMIN_TOKEN"] = secrets.token_hex(16)
     _, admin = children.announced(
         "NSM broker", [
             "nsm", "listen", "--bind-port", "0", "--admin-bind", "127.0.0.1:0",
-            "--max-registrations", parties, "--max-registrations-per-host", parties,
-            *network
+            "--max-registrations", parties, "--max-registrations-per-host",
+            parties, *network
         ], rb"^nsm: admin listener on http://" + ENDPOINT
     )
-    broker = broker_status(admin)["bound"]
+    return admin, broker_status(admin)["bound"]
+
+
+def publish_pipes(children, network, broker, key, count):
+    """
+    Start the three qpipe listeners and register their live addresses in NSM.
+    """
     bind_ip = broker.split(":")[0]
     pipes = {}
     listeners = {}
     for pipe in ("work", "completions", "results"):
-        # The pinned orchestrator reports its kernel-bound control address at
-        # INFO. Publish that live listener without closing and rebinding a port.
+        # Port zero lets the OS choose a free port. Read it from the startup log.
         listeners[pipe], addr = children.announced(
             f"{pipe} pipe", ["orchestrator", f"{bind_ip}:0"],
             rb"Orchestrator control listening on " + ENDPOINT, service=False,
             env=dict(os.environ, RUST_LOG="info", RUST_LOG_STYLE="never")
         )
         pipes[pipe] = addr
-        # NSM grants exclusive claims. Each worker gets a heartbeat session
-        # for the same work pipe. The other two endpoints are shared lookups.
+        # Work claims are exclusive. All claims lead to the same work queue.
         slots = count if pipe == "work" else 1
         for _ in range(slots):
             children.start(f"NSM {pipe} publisher", [
                 "nsm", "publish", broker, "--key", f"{key}/{pipe}",
                 "--service-port", addr.split(":")[1], *network
             ], service=True)
+    return pipes, listeners["work"]
 
+
+def wait_for_coordinator(children, coordinator, work_listener, admin, count):
+    """Watch for lost worker claims while the work queue is open."""
+    next_check = time.monotonic() + 2
+    while coordinator.poll() is None:
+        children.check()
+        # Workers release their claims normally when the work queue closes.
+        if work_listener.poll() is None and time.monotonic() >= next_check:
+            if broker_status(admin)["counts"]["clients"] < count:
+                raise ScanError("NSM lost a worker heartbeat during the scan")
+            next_check = time.monotonic() + 2
+        time.sleep(0.05)
+
+
+def head(
+            children, host, key, count, prefix, outfile,
+            task_timeout, in_flight, grace
+        ):
+    """
+    Start the collector first. Release the root task once all workers connect.
+    """
+    count = int(count)
+    network = network_options(host)
+    admin, broker = start_broker(children, network, count)
+    pipes, work_listener = publish_pipes(children, network, broker, key, count)
     children.until(
         lambda: broker_status(admin)["counts"]["services"] == count + 2,
         STARTUP, "timed out registering stat pipes with NSM", interval=0.2
@@ -190,7 +216,7 @@ def head(
         *role, "collect", "--results", pipes["results"], "-o", outfile,
         "--wait", str(STARTUP)
     ])
-    # One bootstrap address crosses the scheduler. stdout belongs to collect.
+    # The launcher reads this address from stderr to start the worker ranks.
     os.write(2, READY + broker.encode() + b"\n")
     children.until(
         lambda: broker_status(admin)["counts"]["clients"] == count,
@@ -202,17 +228,7 @@ def head(
         "--wait", str(STARTUP), "--task-timeout", task_timeout,
         "--in-flight", in_flight, "--", prefix
     ])
-    # A suspended or partitioned worker step can still look alive to srun.
-    # Act on NSM's heartbeat verdict while the work queue is accepting tasks.
-    # Workers naturally release their claims once qpipe closes that queue.
-    next_check = time.monotonic() + 2
-    while coordinator.poll() is None:
-        children.check()
-        if listeners["work"].poll() is None and time.monotonic() >= next_check:
-            if broker_status(admin)["counts"]["clients"] < count:
-                raise ScanError("NSM lost a worker heartbeat during the scan")
-            next_check = time.monotonic() + 2
-        time.sleep(0.05)
+    wait_for_coordinator(children, coordinator, work_listener, admin, count)
     children.until(
         lambda: collector.poll() is not None, float(grace),
         f"collector did not finish within {grace}s of the coordinator"
@@ -220,6 +236,7 @@ def head(
 
 
 def worker(children, broker, key, threads):
+    """Hold one NSM work claim for the lifetime of a threaded qpipe worker."""
     ip, port = broker.split(":")
     _, work = children.announced(
         "NSM worker claim", [
@@ -246,7 +263,9 @@ def steps(args):
 
     nodelist = os.environ.get("SLURM_JOB_NODELIST")
     if not nodelist:
-        raise ScanError("stat_srun requires a Slurm allocation (SLURM_JOB_NODELIST)", 2)
+        raise ScanError(
+            "stat_srun requires a Slurm allocation (SLURM_JOB_NODELIST)", 2
+        )
     hosts = subprocess.check_output(
         ["scontrol", "show", "hostnames", nodelist], text=True
     ).splitlines()
@@ -257,7 +276,9 @@ def steps(args):
             raise ScanError("--nodes must fit the Slurm allocation", 2)
         hosts = hosts[:args.nodes]
         if args.process and args.process < args.nodes:
-            raise ScanError("--process must allow at least one worker per selected node", 2)
+            raise ScanError(
+                "--process must allow at least one worker per selected node", 2
+            )
     elif args.process:
         hosts = hosts[:args.process]
 
@@ -284,6 +305,9 @@ def steps(args):
 
 
 def dispatch(children, args):
+    """
+    Launch the head, then pass its broker address to the local or Slurm workers.
+    """
     env_dir = ROOT / (os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv")
     python = Path(os.environ.get("LUSTRE_DLM_PYTHON") or env_dir / "bin/python")
     if not python.is_absolute() or not python.is_file() or not os.access(python, os.X_OK):
@@ -295,8 +319,8 @@ def dispatch(children, args):
     head_proc, broker = children.announced(
         "stat head", [
             *head_step, python, str(HERE), "head", host, key, str(count),
-            args.prefix, args.outfile, str(args.task_timeout), str(args.in_flight),
-            str(args.collect_grace)
+            args.prefix, args.outfile, str(args.task_timeout),
+            str(args.in_flight), str(args.collect_grace)
         ], rb"^" + READY + ENDPOINT, service=False
     )
     for _ in range(1 if args.slurm else count):
@@ -314,6 +338,7 @@ def positive(value):
 
 
 def managed(operation, *args, group_steps=False):
+    """Run a launcher role and reap its children on both success and failure."""
     def terminate(signum, _frame):
         raise SystemExit(128 + signum)
 
@@ -340,6 +365,7 @@ def managed(operation, *args, group_steps=False):
 
 
 def launch(*, slurm):
+    """Parse the scan command and supervise local processes or Slurm job steps."""
     parser = argparse.ArgumentParser(description="Scan a directory tree to JSONL.")
     parser.add_argument("--prefix", required=True, help="root of the tree to scan")
     parser.add_argument("--outfile", default="-", help="JSONL destination (default stdout)")

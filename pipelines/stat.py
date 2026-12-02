@@ -1,11 +1,9 @@
 #!/usr/bin/env python
+"""Walk a live directory tree using one qpipe task per directory."""
 
 from __future__ import annotations
 
-import errno
-import os
-import sys
-import argparse
+import errno, os, sys, argparse
 
 from collections.abc import Iterable, Iterator
 from itertools       import batched
@@ -19,104 +17,89 @@ from qpipe.work import (
 )
 
 
-# subdirectories per beget frame
+# Maximum child paths sent in one discovery message.
 DISCOVER_EVERY = 1_000_000
 
 FIELDS = ("st_size", "st_atime", "st_mtime", "st_ctime")
 
 
-def object_record(name: str, path:str, code:int, obj: Any) -> dict[str, Any]:
-    """
-    ObjectSummary →  plain dict containing only the fields the listing
-    populated.
-    """
-    rec: dict[str, Any] = {
+def object_record(name: str, path: str, code: int, obj: Any = None) -> dict[str, Any]:
+    """Build an inventory row, omitting stat fields when a lookup failed."""
+    record: dict[str, Any] = {
         "name": name,
         "path": path,
         "code": code
     }
 
     for attr in FIELDS:
-        v = getattr(obj, attr, None)
-        if v is not None:
-            rec[attr] = v
+        value = getattr(obj, attr, None)
+        if value is not None:
+            record[attr] = value
 
-    return rec
+    return record
 
 
 def subdirs(it, result: Emit) -> Iterator[str]:
     """
-    Stream one directory: emit a record per non-directory entry as it goes,
-    and yield each subdirectory's path for the caller to batch.
+    Yield child directories for later tasks and emit metadata for other entries.
     """
-    for e in it:
+    for entry in it:
         try:
-            if e.is_dir(follow_symlinks=False):
-                yield e.path
+            if entry.is_dir(follow_symlinks=False):
+                yield entry.path
                 continue
             result(object_record(
-                e.name, e.path, 0, e.stat(follow_symlinks=False)
+                entry.name, entry.path, 0, entry.stat(follow_symlinks=False)
             ))
         except QpipeError:
-            raise                        # pipe is gone: the harness must see it
+            raise  # A broken result pipe ends the worker.
         except FileNotFoundError:
-            continue                     # removed since readdir: not in the tree
+            continue  # The entry disappeared after the listing.
         except OSError:
-            result(object_record(e.name, e.path, 1, object()))
+            result(object_record(entry.name, entry.path, 1))
 
 
 def scan(spec: Spec, result: Emit, discover: Discover) -> None:
-    """One readdir, one lstat per entry; at most DISCOVER_EVERY paths held."""
+    """
+    Send entry rows to result and batches of child paths to discover.
+
+    If listing is denied, the directory's own row carries EACCES.
+    """
     path = spec.get("path", ".")
-    # Owners keep working while their tree is scanned: a directory removed
-    # after its parent was listed is simply no longer part of the tree.
     try:
-        it = os.scandir(path)
+        entries = os.scandir(path)
     except FileNotFoundError:
         return
     except PermissionError:
-        # An owner-run scan meets directories it may not open (for example a
-        # service-owned folder inside a home). Record the directory itself with
-        # the errno so the publisher can report the snapshot as partial.
-        try:
-            info = os.lstat(path)
-        except FileNotFoundError:
-            return
-        result(object_record(os.path.basename(path), path, errno.EACCES, info))
-        return
+        code = errno.EACCES
     except OSError as err:
         raise Permanent(f"cannot list '{path}': {err}") from err
-
-    with it:
-        for chunk in batched(subdirs(it, result), DISCOVER_EVERY):
-            discover({"children": list(chunk)})
+    else:
+        code = 0
+        with entries:
+            for chunk in batched(subdirs(entries, result), DISCOVER_EVERY):
+                discover({"children": list(chunk)})
 
     try:
         info = os.lstat(path)
     except FileNotFoundError:
         return
-    result(object_record(os.path.basename(path), path, 0, info))
+    result(object_record(os.path.basename(path), path, code, info))
 
 
 def make_coordinator(args: argparse.Namespace) -> Coordinator:
     """
-    Build the listing strategy: one seed (the --prefix subtree), children
-    begotten by workers expand at depth + 1, prefixes dedup by identity.
+    Start at the prefix and deduplicate child paths within each parent task.
     """
     seed_prefix = args.prefix
 
     def spec(prefix: str, depth: int) -> Spec:
-        """One prefix's work payload"""
         return {"path": prefix, "depth": depth}
 
     def seeds() -> Iterator[Spec]:
-        """The single root task: the seed subtree at depth 0."""
         yield spec(seed_prefix, 0)
 
     def expand(parent: Spec, disc: Discovery) -> Iterable[Spec]:
-        """
-        Begotten children become tasks one level deeper than their parent.
-        """
         return (
             spec(child, parent["depth"] + 1) for child in disc.get("children", [])
         )
@@ -127,22 +110,20 @@ def make_coordinator(args: argparse.Namespace) -> Coordinator:
 
 
 def make_worker(args: argparse.Namespace) -> Worker:
-    """
-    Build the listing worker: one prefix per task, object records to the
-    results pipe, child prefixes begotten back to the coordinator.
-    """
+    """Route each qpipe job to a single directory scan."""
     def process(
-            _state: NoneType, job: Job, result: Emit, discover: Discover
+            _state: None, job: Job, result: Emit, discover: Discover
         ) -> None:
-        """Scan one prefix."""
         scan(job.spec, result, discover)
 
     return Worker(setup=lambda: None, process=process)
 
 
 def add_coordinator_args(p: argparse.ArgumentParser) -> None:
-    """stat-specific coordinator flags."""
-    p.add_argument("prefix")
+    """
+    Accept the launcher's --prefix value as the coordinator's positional root.
+    """
+    p.add_argument("prefix", help="directory where the scan starts")
 
 
 PIPELINE = Pipeline(

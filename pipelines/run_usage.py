@@ -18,6 +18,7 @@ import uuid
 
 
 def private_directory(path: Path) -> None:
+    """Create the inventory directory or verify that only its owner can access it."""
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = path.stat()
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -43,6 +44,7 @@ def prune_inventories(inventory_dir: Path, keep: Path) -> None:
 
 
 def revision(root: Path) -> str:
+    """Use the deployed revision when supplied, otherwise read the checkout's HEAD."""
     configured = os.environ.get("LUSTRE_DLM_REVISION", "").strip()
     if configured:
         return configured
@@ -53,7 +55,23 @@ def revision(root: Path) -> str:
     return result.stdout.strip() if result.returncode == 0 else "unknown"
 
 
+def write_manifest(manifest: Path, payload: dict) -> None:
+    """Replace the completion manifest after the new JSON has reached disk."""
+    fd, name = tempfile.mkstemp(prefix=".latest-", suffix=".json", dir=manifest.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as temporary:
+            json.dump(payload, temporary, sort_keys=True)
+            temporary.write("\n")
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(name, manifest)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
 def run(args) -> Path:
+    """Scan under the owner's lock, publish the report, then advance latest.json."""
     project = Path(__file__).resolve().parents[1]
     owner_root = Path(args.root).resolve(strict=True)
     if not owner_root.is_dir() or owner_root.stat().st_uid != os.getuid():
@@ -75,9 +93,7 @@ def run(args) -> Path:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError("another usage collection is already active") from error
-        # Holding the lock, no other collection can be writing here: an
-        # unfinished inventory is left over from a killed run (each can be
-        # many GB), never live data.
+        # With the lock held, hidden inventories can only belong to interrupted runs.
         for stale in inventory_dir.glob(".lustre-*.jsonl"):
             if stale.is_file() and not stale.is_symlink():
                 stale.unlink()
@@ -109,15 +125,7 @@ def run(args) -> Path:
                 "report_bytes": output.stat().st_size,
                 **{f"report_{key}": value for key, value in report_counts(output).items()},
             }
-            fd, temporary_name = tempfile.mkstemp(
-                prefix=".latest-", suffix=".json", dir=inventory_dir
-            )
-            with os.fdopen(fd, "w", encoding="utf-8") as temporary:
-                json.dump(payload, temporary, sort_keys=True)
-                temporary.write("\n")
-                temporary.flush()
-                os.fsync(temporary.fileno())
-            os.replace(temporary_name, manifest)
+            write_manifest(manifest, payload)
             prune_inventories(inventory_dir, completed)
             return manifest
         finally:
