@@ -125,6 +125,17 @@ source and totals. `status`, `complete_input` and `unreadable_directories`
 describe coverage. `snapshot_at` dates the scan. `published_at` dates the
 report. GBI opens it read-only.
 
+The nightly collector can pass `--nightly-run-id` to add `lifecycle_files` to
+the same database. Both tables use the completed inventory from that run.
+The existing folder report schema and totals are preserved. The inventory
+retains its original timestamp fields and adds precise nanosecond timestamps,
+type/mode, UID, GID, link count and inode. The lifecycle table indexes
+`last_used` and the parent directory. Each timestamp is UTC with nine
+fractional digits. The scanner includes regular files owned by the caller
+that could enter the notice window in the next 24 hours, using 90 unused
+days and a 30-day lookahead. `metadata` identifies the run, policy, inventory
+schema and lifecycle schema. A partial inventory remains a partial report.
+
 ## Schedule-ready collection
 
 The nightly Prefect flow `storage-usage` in gbi-data-platform runs

@@ -28,7 +28,7 @@ def private_directory(path: Path) -> None:
 def report_counts(report: Path) -> dict[str, str]:
     """Read the published report's own totals for the completion manifest."""
     keys = ("status", "entries", "apparent_bytes", "unreadable_directories", "snapshot_at",
-            "fss_observed_at")
+            "fss_observed_at", "nightly_run_id", "lifecycle_schema_version", "inventory_schema_version")
     with sqlite3.connect(f"{report.as_uri()}?mode=ro", uri=True) as db:
         rows = dict(db.execute(
             f"SELECT key, value FROM metadata WHERE key IN ({','.join('?' * len(keys))})", keys
@@ -87,6 +87,7 @@ def run(args) -> Path:
     lock_path = inventory_dir / ".collection.lock"
     stat_command = Path(args.stat_command or project / "stat_srun").resolve()
     publisher = Path(args.publisher or project / "pipelines" / "usage.py").resolve()
+    nightly_run_id = getattr(args, "nightly_run_id", None)
 
     with lock_path.open("a+", encoding="utf-8") as lock:
         try:
@@ -116,6 +117,7 @@ def run(args) -> Path:
                 *(["--fss-usage", str(Path(args.fss_usage).resolve())]
                   if args.fss_usage else []),
                 *(["--fss-carry-forward"] if getattr(args, "fss_carry_forward", False) else []),
+                *(["--nightly-run-id", nightly_run_id] if nightly_run_id else []),
             ], check=True)
             payload = {
                 "status": "complete", "snapshot_at": snapshot_at,
@@ -144,6 +146,7 @@ def main() -> int:
     parser.add_argument("--root", required=True, help="owner's canonical Lustre root")
     parser.add_argument("--inventory-dir", required=True, help="private completed inventories and manifest")
     parser.add_argument("--output", required=True, help="owner-scoped SQLite usage report")
+    parser.add_argument("--nightly-run-id", help="add lifecycle rows for this Prefect run UUID")
     parser.add_argument("--fss-usage", help="owner-scoped OCI FSS usage JSON")
     parser.add_argument("--fss-carry-forward", action="store_true",
                         help="FSS lookup failed this week: keep the previous FSS values")

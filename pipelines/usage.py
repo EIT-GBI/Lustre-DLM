@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 import json
 import os
@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+from uuid import UUID
 
 
 SCHEMA = """
@@ -24,6 +25,21 @@ CREATE TABLE directories (
     apparent_bytes INTEGER NOT NULL, entries INTEGER NOT NULL
 );
 """
+
+LIFECYCLE_SCHEMA = """
+CREATE TABLE lifecycle_files (
+    path TEXT PRIMARY KEY, parent_path TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+    mode INTEGER NOT NULL, uid INTEGER NOT NULL, gid INTEGER NOT NULL,
+    nlink INTEGER NOT NULL, inode INTEGER NOT NULL, atime TEXT NOT NULL,
+    mtime TEXT NOT NULL, ctime TEXT NOT NULL, last_used TEXT NOT NULL, skip_reason TEXT
+)
+"""
+LIFECYCLE_COLUMNS = {
+    "st_mode": "BIGINT", "st_uid": "BIGINT", "st_gid": "BIGINT", "st_nlink": "BIGINT",
+    "st_ino": "UBIGINT", "st_atime_ns": "BIGINT", "st_mtime_ns": "BIGINT", "st_ctime_ns": "BIGINT",
+}
+NANOSECONDS = 1_000_000_000
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def source_files(source: Path) -> list[Path]:
@@ -110,7 +126,7 @@ def ensure_directory(db, path):
         path = parent
 
 
-def select_inventory(source, root):
+def select_inventory(source, root, lifecycle=False):
     """Expose the selected source rows without materializing the full subset."""
     import duckdb
 
@@ -119,7 +135,8 @@ def select_inventory(source, root):
         (path == duckdb.ConstantExpression(root))
         | duckdb.FunctionExpression("starts_with", path, duckdb.ConstantExpression(root + "/"))
     )
-    selected.project("path, st_size, code").create_view("selected")
+    columns = ["path", "st_size", "code", *LIFECYCLE_COLUMNS] if lifecycle else ["path", "st_size", "code"]
+    selected.project(", ".join(columns)).create_view("selected")
 
 
 def duckdb_memory_limit():
@@ -219,7 +236,44 @@ def roll_up_totals(db):
         )
 
 
-def aggregate(db, files, root, scratch):
+def utc_timestamp(nanoseconds):
+    seconds, fraction = divmod(nanoseconds, NANOSECONDS)
+    whole = datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds")
+    return f"{whole[:19]}.{fraction:09d}Z"
+
+
+def write_lifecycle(db, source, root, cutoff):
+    """Copy old regular files belonging to this UID from the same validated inventory."""
+    missing = " OR ".join(f"{column} IS NULL" for column in LIFECYCLE_COLUMNS)
+    if source.execute(f"SELECT count(*) FROM selected WHERE code = 0 AND ({missing})").fetchone()[0]:
+        raise ValueError("inventory is missing lifecycle stat fields")
+    since_epoch = cutoff - EPOCH
+    cutoff_ns = (since_epoch.days * 86400 + since_epoch.seconds) * NANOSECONDS
+    cutoff_ns += since_epoch.microseconds * 1000
+    db.execute(LIFECYCLE_SCHEMA)
+    cursor = source.execute(r"""
+        SELECT path, regexp_replace(path, '/[^/]*$', '') AS parent, st_size, st_mode,
+               st_uid, st_gid, st_nlink, st_ino, st_atime_ns, st_mtime_ns, st_ctime_ns,
+               greatest(st_atime_ns, st_mtime_ns, st_ctime_ns) AS last_used,
+               CASE WHEN st_nlink <> 1 THEN 'multiple_links'
+                    WHEN octet_length(encode(path)) + 10 > 1024 THEN 'oversized_key' END
+        FROM selected
+        WHERE code = 0 AND st_uid = $uid AND (st_mode & $file_type) = $regular
+          AND path <> $root AND last_used <= $cutoff
+          AND NOT regexp_matches(substr(path, length($root) + 2),
+                                 '(^|/)\.gbi|(^|/)\.prefect-dev(/|$)|^(projects|shared|containers)(/|$)')
+    """, {"root": root, "uid": os.getuid(), "file_type": 0o170000,
+          "regular": stat.S_IFREG, "cutoff": cutoff_ns})
+    while batch := cursor.fetchmany(1000):
+        db.executemany(
+            "INSERT INTO lifecycle_files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ((*row[:8], *(utc_timestamp(value) for value in row[8:12]), row[12]) for row in batch),
+        )
+    db.execute("CREATE INDEX lifecycle_files_last_used ON lifecycle_files(last_used)")
+    db.execute("CREATE INDEX lifecycle_files_parent ON lifecycle_files(parent_path)")
+
+
+def aggregate(db, files, root, scratch, lifecycle_cutoff=None):
     """Build subtree totals in SQLite and reconcile the root with the inventory."""
     try:
         import duckdb
@@ -230,19 +284,22 @@ def aggregate(db, files, root, scratch):
         "preserve_insertion_order": False, "temp_directory": str(scratch)
     }) as source:
         names = [str(path) for path in files]
+        schema = {"path": "VARCHAR", "st_size": "BIGINT", "code": "BIGINT"}
+        if lifecycle_cutoff is not None:
+            schema.update(LIFECYCLE_COLUMNS)
         if files[0].suffix.lower() == ".jsonl":
-            source.read_json(names, format="newline_delimited", columns={
-                "path": "VARCHAR", "st_size": "BIGINT", "code": "BIGINT",
-            }).create_view("inventory")
+            source.read_json(names, format="newline_delimited", columns=schema).create_view("inventory")
         else:
             source.read_parquet(names).create_view("inventory")
         columns = {row[0] for row in source.execute("DESCRIBE inventory").fetchall()}
-        if not {"path", "st_size", "code"}.issubset(columns):
-            raise ValueError("inventory needs path, st_size and code columns")
-        select_inventory(source, root)
+        if missing := schema.keys() - columns:
+            raise ValueError(f"inventory is missing columns: {', '.join(sorted(missing))}")
+        select_inventory(source, root, lifecycle_cutoff is not None)
         count, total, unreadable = validate_rows(source)
         write_parent_totals(db, source, root, scratch)
         assign_directory_metadata(db, source, root)
+        if lifecycle_cutoff is not None:
+            write_lifecycle(db, source, root, lifecycle_cutoff)
     roll_up_totals(db)
     observed = db.execute(
         "SELECT apparent_bytes, entries FROM directories WHERE path='.'"
@@ -262,6 +319,20 @@ def publish(args):
         stamp = datetime.fromisoformat(args.snapshot_at.replace("Z", "+00:00"))
         if stamp.tzinfo is None or stamp > datetime.now(timezone.utc):
             raise ValueError("snapshot time must include a timezone and must not be in the future")
+        lifecycle_metadata = {}
+        lifecycle_cutoff = None
+        if nightly_run_id := getattr(args, "nightly_run_id", None):
+            nightly_run_id = str(UUID(nightly_run_id))
+            unused_days, notice_days = args.unused_days, args.notice_days
+            if not 0 <= notice_days < unused_days:
+                raise ValueError("notice days must be nonnegative and shorter than unused days")
+            # Include files that could enter the notice window before the report is stale.
+            lifecycle_cutoff = stamp.astimezone(timezone.utc) - timedelta(days=unused_days - notice_days - 1)
+            lifecycle_metadata = {
+                "nightly_run_id": nightly_run_id, "lifecycle_schema_version": "1",
+                "inventory_schema_version": "2", "unused_days": str(unused_days),
+                "notice_days": str(notice_days),
+            }
         root = Path(os.path.abspath(args.root))
         root.stat()
         if not root.is_dir() or root.stat().st_uid != os.getuid() or root == Path("/"):
@@ -286,7 +357,7 @@ def publish(args):
             os.close(fd)
             with closing(sqlite3.connect(temporary)) as db:
                 db.executescript(SCHEMA)
-                count, total, unreadable = aggregate(db, files, str(root), scratch)
+                count, total, unreadable = aggregate(db, files, str(root), scratch, lifecycle_cutoff)
                 print("usage: indexing folder report", file=sys.stderr, flush=True)
                 db.execute("CREATE INDEX directories_parent ON directories"
                            "(parent_path, apparent_bytes DESC, path)")
@@ -302,6 +373,7 @@ def publish(args):
                     "source": str(source), "entries": str(count), "apparent_bytes": str(total),
                 }
                 metadata.update(fss)
+                metadata.update(lifecycle_metadata)
                 db.executemany("INSERT INTO metadata VALUES (?, ?)", metadata.items())
                 db.commit()
             fd, destination_temporary = tempfile.mkstemp(
@@ -338,6 +410,9 @@ def main():
     parser.add_argument("--output", help="private SQLite report (default: ~/.gbi/usage.sqlite3)")
     parser.add_argument("--completed", action="store_true", help="confirm the inventory job finished successfully")
     parser.add_argument("--snapshot-at", required=True, help="original inventory timestamp with timezone, not conversion time")
+    parser.add_argument("--nightly-run-id", help="add lifecycle rows for this Prefect run UUID")
+    parser.add_argument("--unused-days", type=int, default=90)
+    parser.add_argument("--notice-days", type=int, default=30)
     parser.add_argument("--fss-usage", help="owner-scoped OCI FSS usage JSON")
     parser.add_argument("--fss-carry-forward", action="store_true",
                         help="this week's FSS lookup failed: keep the previous report's FSS values")

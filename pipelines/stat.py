@@ -20,7 +20,11 @@ from qpipe.work import (
 # Maximum child paths sent in one discovery message.
 DISCOVER_EVERY = 1_000_000
 
-FIELDS = ("st_size", "st_atime", "st_mtime", "st_ctime")
+FIELDS = (
+    "st_size", "st_atime", "st_mtime", "st_ctime",
+    "st_mode", "st_uid", "st_gid", "st_nlink", "st_ino",
+    "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+)
 
 
 def object_record(name: str, path: str, code: int, obj: Any = None) -> dict[str, Any]:
