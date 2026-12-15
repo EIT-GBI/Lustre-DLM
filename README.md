@@ -127,16 +127,19 @@ report. GBI opens it read-only.
 
 ## Schedule-ready collection
 
-The weekly Prefect flow `storage-usage` in gbi-data-platform runs
+The nightly Prefect flow `storage-usage` in gbi-data-platform runs
 `pipelines/run_usage.py` for each owner inside a Slurm allocation. A pinned
 Lmod module provides the wrapper, its uv-managed Python, the locked
-dependencies, and the release revision. [GBI software modules](https://github.com/EIT-GBI/GBI-Compute-Software-Modules)
+dependencies, NSM 0.1.1, and the release revision. Module builds must run
+`setup --extra usage` with `UV_PROJECT_ENVIRONMENT` set to the versioned venv,
+so NSM is installed beside its Python and qpipe executables.
+[GBI software modules](https://github.com/EIT-GBI/GBI-Compute-Software-Modules)
 
 ```sh
-/mnt/gbi-shared/software/lustre-dlm/0.2.7/bin/lustre-dlm-usage \
+/mnt/gbi-shared/software/lustre-dlm/0.2.8/bin/lustre-dlm-usage \
     --root /mnt/lustre/users/OWNER \
     --inventory-dir /mnt/lustre/users/OWNER/.gbi/inventory \
-    --output /mnt/gbi-shared/home/OWNER/.gbi/usage.sqlite3 \
+    --output /mnt/lustre/users/OWNER/.gbi/usage.sqlite3 \
     --threads 16 --processes 2
 ```
 
