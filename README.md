@@ -125,6 +125,24 @@ source and totals. `status`, `complete_input` and `unreadable_directories`
 describe coverage. `snapshot_at` dates the scan. `published_at` dates the
 report. GBI opens it read-only.
 
+The nightly collector can pass `--nightly-run-id` to add `lifecycle_files` to
+the same database. Both tables use the completed inventory from that run.
+The existing folder report schema and totals are preserved. The inventory
+retains its original timestamp fields and adds precise nanosecond timestamps,
+type/mode, UID, GID, link count and inode. The lifecycle table indexes
+`last_used` and the parent directory. Each timestamp is UTC with nine
+fractional digits. The scanner includes regular files owned by the caller
+that could enter the notice window in the next 24 hours, using 90 unused
+days and a 30-day lookahead. `metadata` identifies the run, policy, inventory
+schema and lifecycle schema. A partial inventory remains a partial report.
+SQLite records the inode's 64 bits as a signed integer. Interpret it modulo
+2⁶⁴ when comparing it with an unsigned inode from the filesystem.
+The Prefect worker can also pass `--stage-records` in a Slurm job with the
+maintained records prolog. Before releasing the inventory lock, the runner
+copies the closed report and raw JSONL into its job-local input directory and
+writes a completion marker with sizes and SHA-256 digests. A staging failure
+appears in the nightly manifest. The existing SQLite report remains readable.
+
 ## Schedule-ready collection
 
 The nightly Prefect flow `storage-usage` in gbi-data-platform runs

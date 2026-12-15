@@ -24,6 +24,12 @@ class LiveTree(unittest.TestCase):
         self.scan("/nonexistent/removed-directory")
         self.assertEqual((self.records, self.discovered), ([], []))
 
+    def test_successful_row_keeps_precise_stat_values(self):
+        info = os.lstat(__file__)
+        row = self.stat.object_record("fixture", __file__, 0, info)
+        for field in self.stat.FIELDS:
+            self.assertEqual(row[field], getattr(info, field))
+
     def test_entry_removed_between_readdir_and_stat_is_skipped(self):
         class Vanished:
             name, path = "gone.bin", "/x/gone.bin"

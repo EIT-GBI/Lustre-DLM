@@ -1,8 +1,10 @@
 import importlib.util
 from contextlib import closing
+from datetime import datetime
 import sqlite3
 import json
 import os
+import stat
 import tempfile
 import time
 import unittest
@@ -55,6 +57,64 @@ def test_rollup_literal_paths_and_foreign_root_filter(tmp_path: Path):
         assert db.execute("SELECT apparent_bytes FROM directories WHERE path='.'").fetchone() == (171,)
         assert db.execute("SELECT apparent_bytes FROM directories WHERE path='nested'").fetchone() == (50,)
         assert db.execute("SELECT apparent_bytes FROM directories WHERE path=?", ("weird%_dir",)).fetchone() == (7,)
+
+
+def test_nightly_report_uses_the_same_inventory_and_preserves_nanoseconds(tmp_path):
+    root = tmp_path / "alice"
+    root.mkdir()
+    source = tmp_path / "inventory.jsonl"
+    output = tmp_path / "usage.sqlite3"
+    cutoff = int(datetime.fromisoformat("2026-07-23T00:00:00+00:00").timestamp()) * 10**9
+
+    def entry(name, **overrides):
+        return {
+            "path": str(root / name), "code": 0, "st_size": 7, "st_mode": stat.S_IFREG | 0o600,
+            "st_uid": os.getuid(), "st_gid": os.getgid(), "st_nlink": 1, "st_ino": 123,
+            "st_atime_ns": cutoff - 1, "st_mtime_ns": cutoff - 2, "st_ctime_ns": cutoff - 3,
+            **overrides,
+        }
+
+    max_inode = (1 << 64) - 1
+    rows = [entry("", st_mode=stat.S_IFDIR | 0o700), entry("old", st_ino=max_inode),
+            entry("edge", st_ctime_ns=cutoff),
+            entry("recent", st_ctime_ns=cutoff + 1), entry("foreign", st_uid=os.getuid() + 1),
+            entry("symlink", st_mode=stat.S_IFLNK), entry(".gbi/inventory/dlm"),
+            entry("projects/other"), entry("hardlink", st_nlink=2), entry("λ" * 512)]
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    args = SimpleNamespace(
+        completed=True, snapshot_at="2026-09-20T00:00:00Z", root=str(root), input=str(source),
+        output=str(output), nightly_run_id="00000000-0000-4000-8000-000000000015",
+        unused_days=90, notice_days=30,
+    )
+    assert usage.publish(args) == 0
+    with closing(sqlite3.connect(output)) as db:
+        metadata = dict(db.execute("SELECT * FROM metadata"))
+        assert metadata["schema_version"] == metadata["lifecycle_schema_version"] == "1"
+        assert metadata["nightly_run_id"] == args.nightly_run_id
+        assert metadata["status"] == "complete"
+        assert db.execute("SELECT apparent_bytes, entries FROM directories WHERE path='.'").fetchone() == (70, 10)
+        candidates = {Path(path).name: (last_used, skip) for path, last_used, skip in db.execute(
+            "SELECT path, last_used, skip_reason FROM lifecycle_files"
+        )}
+        assert candidates == {
+            "old": ("2026-07-22T23:59:59.999999999Z", None),
+            "edge": ("2026-07-23T00:00:00.000000000Z", None),
+            "hardlink": ("2026-07-22T23:59:59.999999999Z", "multiple_links"),
+            "λ" * 512: ("2026-07-22T23:59:59.999999999Z", "oversized_key"),
+        }
+        assert {row[1] for row in db.execute("PRAGMA index_list(lifecycle_files)")} >= {
+            "lifecycle_files_last_used", "lifecycle_files_parent",
+        }
+        stored_inode, = db.execute(
+            "SELECT inode FROM lifecycle_files WHERE path = ?", (str(root / "old"),)
+        ).fetchone()
+        assert stored_inode % (1 << 64) == max_inode
+
+    previous = output.read_bytes()
+    del rows[1]["st_uid"]
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    assert usage.publish(args) == 2
+    assert output.read_bytes() == previous
 
 
 def test_owner_scoped_fss_measurement_is_published(tmp_path: Path):
