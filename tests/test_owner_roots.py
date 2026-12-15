@@ -36,6 +36,10 @@ def entry(path, **overrides):
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
+    personal = tmp_path / "personal"
+    personal.mkdir(mode=0o700)
+    monkeypatch.setitem(globals(), "PERSONAL", str(personal))
+    monkeypatch.setattr(owner_roots.tempfile, "tempdir", str(tmp_path))
     roots = {
         root: [entry(root, st_mode=stat.S_IFDIR | 0o750), entry(root + "/old")]
         for root in (PERSONAL, PROJECT, SHARED)
@@ -49,7 +53,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(run_usage, "RECORDS_ROOT", tmp_path / "records")
     monkeypatch.setattr(run_usage, "revision", lambda _: "fixture-revision")
 
-    def identity(root, _personal):
+    def identity(root, personal):
         if str(root) in unavailable:
             raise PermissionError(errno.EACCES, "denied")
         return 1, 2
@@ -67,7 +71,8 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(owner_roots.subprocess, "run", scan)
     args = SimpleNamespace(
         root=PERSONAL, additional_root=[PROJECT, SHARED], nightly_run_id=RUN, stage_records=True,
-        inventory_dir=str(tmp_path / "inventory"), output=str(tmp_path / "legacy" / "usage.sqlite3"),
+        inventory_dir=str(tmp_path / "inventory"), output=str(personal / ".gbi" / "usage.sqlite3"),
+        legacy_inventory_dir=str(personal / ".gbi" / "inventory"),
         fss_usage=None, fss_carry_forward=False, stat_command=str(tmp_path / "stat_srun"),
         threads=4, processes=1, nodes=1,
     )
@@ -118,7 +123,11 @@ def test_mixed_uid_roots_share_one_sealed_report_and_keep_personal_totals(world)
         raw = (world.spool / name).read_bytes()
         assert marker["files"][kind] == {"bytes": len(raw), "sha256": base64.b64encode(hashlib.sha256(raw).digest()).decode()}
         assert stat.S_IMODE((world.spool / name).stat().st_mode) == 0o600
-    assert Path(world.args.output).read_bytes() == (world.spool / "usage.sqlite3").read_bytes()
+    with closing(sqlite3.connect(world.args.output)) as db:
+        assert db.execute("SELECT apparent_bytes, entries FROM directories WHERE path='.'").fetchone() == (21, 3)
+        assert db.execute("SELECT path FROM lifecycle_files").fetchall() == [(PERSONAL + "/old",)]
+        assert "root_path" not in {row[1] for row in db.execute("PRAGMA table_info(lifecycle_files)")}
+        assert dict(db.execute("SELECT * FROM metadata"))["fss_used_bytes"] == "123"
     raw = [json.loads(line) for line in (world.spool / "inventory.jsonl").read_text().splitlines()]
     assert len(raw) == 9 and {row["st_uid"] for row in raw} == {os.getuid(), contributor}
 
@@ -145,9 +154,15 @@ def test_team_only_recipient_retains_old_personal_report_and_fss_observation(wor
         ])
         db.commit()
     previous = output.read_bytes()
+    legacy_dir = Path(world.args.legacy_inventory_dir)
+    legacy_dir.mkdir()
+    (legacy_dir / "latest.json").write_bytes(b"previous personal manifest\n")
+    (legacy_dir / "lustre-old.jsonl").write_bytes(b"previous personal raw\n")
+    previous_legacy = {path: path.read_bytes() for path in legacy_dir.iterdir()}
     world.args.fss_carry_forward = True
     manifest = collect(world)
     assert output.read_bytes() == previous
+    assert {path: path.read_bytes() for path in legacy_dir.iterdir()} == previous_legacy
     assert manifest["report_status"] == "unavailable"
     assert manifest["legacy_report_status"] == "retained"
     assert manifest["records_stage_status"] == "staged"
@@ -229,6 +244,7 @@ def test_normal_cli_accepts_repeated_additional_roots(world, monkeypatch, capsys
     monkeypatch.setattr("sys.argv", [
         "lustre-dlm-usage", "--root", PERSONAL, "--inventory-dir", world.args.inventory_dir,
         "--output", world.args.output, "--additional-root", PROJECT, "--additional-root", SHARED,
+        "--legacy-inventory-dir", world.args.legacy_inventory_dir,
         "--nightly-run-id", RUN, "--stage-records", "--stat-command", world.args.stat_command,
     ])
     assert run_usage.main() == 0
@@ -287,9 +303,81 @@ def test_mapped_scan_preserves_exclusions_without_filtering_contributor_uid(worl
         }
 
 
-@pytest.mark.parametrize("field", ["inventory_dir", "output"])
+@pytest.mark.parametrize("field", ["inventory_dir", "output", "legacy_inventory_dir"])
 def test_output_paths_cannot_write_into_mapped_storage(world, field):
     setattr(world.args, field, PROJECT + "/private")
     with pytest.raises(ValueError, match="outside project/shared roots"):
+        collect(world)
+    assert not world.calls
+
+
+def test_legacy_bytes_never_receive_mapped_paths_or_combined_metadata(world):
+    marker = "WITHDRAWN_PROJECT_MARKER_4d129b91"
+    world.roots[PROJECT].append(entry(PROJECT + "/" + marker, st_uid=os.getuid() + 1))
+    manifest = collect(world)
+    assert manifest["legacy_report_status"] == "published"
+    assert [root for root, _ in world.calls] == [PERSONAL, PROJECT, SHARED]
+    # Positive controls prove the marker reached both combined formats.
+    assert marker.encode() in (world.spool / "usage.sqlite3").read_bytes()
+    assert marker.encode() in (world.spool / "inventory.jsonl").read_bytes()
+    legacy_dir = Path(world.args.legacy_inventory_dir)
+    legacy = json.loads((legacy_dir / "latest.json").read_text())
+    assert legacy["root"] == PERSONAL and "records_roots" not in legacy
+    assert "records_stage_status" not in legacy
+    assert Path(legacy["inventory"]).parent == legacy_dir
+    raw = [json.loads(line) for line in Path(legacy["inventory"]).read_text().splitlines()]
+    assert len(raw) == 2 and all(Path(row["path"]).is_relative_to(PERSONAL) for row in raw)
+    for path in Path(PERSONAL).rglob("*"):
+        if path.is_file():
+            content = path.read_bytes()
+            assert marker.encode() not in content
+            assert b"/mnt/lustre/projects/" not in content
+            assert b"/mnt/lustre/shared/" not in content
+    with closing(sqlite3.connect(world.args.output)) as db:
+        metadata = dict(db.execute("SELECT * FROM metadata"))
+        assert metadata["source"] == legacy["inventory"]
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='lifecycle_roots'").fetchone() is None
+
+
+def test_omitted_legacy_option_retains_every_personal_file(world):
+    legacy = Path(world.args.legacy_inventory_dir)
+    legacy.mkdir(mode=0o700, parents=True)
+    files = {
+        Path(world.args.output): b"existing personal report",
+        legacy / "latest.json": b"existing personal manifest",
+        legacy / "lustre-old.jsonl": b"existing personal inventory",
+    }
+    for path, value in files.items():
+        path.write_bytes(value)
+    world.args.legacy_inventory_dir = None
+    manifest = collect(world)
+    assert manifest["legacy_report_status"] == "retained"
+    assert manifest["records_stage_status"] == "staged"
+    assert {path: path.read_bytes() for path in files} == files
+
+
+def test_combined_inventory_cannot_use_personal_legacy_location(world):
+    world.args.inventory_dir = world.args.legacy_inventory_dir
+    with pytest.raises(ValueError, match="job-local temporary"):
+        collect(world)
+    assert not world.calls
+
+
+@pytest.mark.parametrize("outside", [False, True])
+def test_legacy_destination_symlink_cannot_overwrite_its_target(world, outside):
+    output = Path(world.args.output)
+    output.parent.mkdir()
+    target = (world.base if outside else output.parent) / "untouched.sqlite3"
+    target.write_bytes(b"unchanged target")
+    output.symlink_to(target)
+    with pytest.raises(ValueError, match="without aliases"):
+        collect(world)
+    assert output.is_symlink() and target.read_bytes() == b"unchanged target"
+    assert not world.calls
+
+
+def test_legacy_paths_cannot_leave_the_personal_root(world):
+    world.args.legacy_inventory_dir = str(world.base / "someone-else" / "inventory")
+    with pytest.raises(ValueError, match="beneath the personal root"):
         collect(world)
     assert not world.calls

@@ -9,9 +9,10 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 if __package__:
     from . import run_usage, usage
@@ -45,26 +46,54 @@ def root_identity(root, personal):
 
 
 def private_location(path):
-    path = path.expanduser().resolve()
-    if path.parts[:4] in {("/", "mnt", "lustre", "projects"),
-                          ("/", "mnt", "lustre", "shared")}:
+    path = path.expanduser().absolute()
+    if path.resolve().parts[:4] in {("/", "mnt", "lustre", "projects"),
+                                    ("/", "mnt", "lustre", "shared")}:
         raise ValueError("reports and temporary files must be outside project/shared roots")
     return path
 
 
-def publish_legacy(report, destination):
-    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    usage.check_output(destination)
-    fd, name = tempfile.mkstemp(prefix=".usage-", suffix=".sqlite3", dir=destination.parent)
-    try:
-        with os.fdopen(fd, "wb") as target, report.open("rb") as source:
-            shutil.copyfileobj(source, target, length=1024**2)
-            target.flush()
-            os.fsync(target.fileno())
-        usage.check_output(destination)
-        os.replace(name, destination)
-    finally:
-        Path(name).unlink(missing_ok=True)
+def legacy_locations(personal_root, inventory_dir, destination):
+    for path in (inventory_dir, destination):
+        if (path.resolve() != path or not path.is_relative_to(personal_root)
+                or path == personal_root):
+            raise ValueError("legacy paths must stay beneath the personal root without aliases")
+
+
+def publish_legacy(source, inventory_dir, destination, root, snapshot, basename, revision, args):
+    """Build a fresh personal-only report from the captured personal scan."""
+    legacy_locations(root, inventory_dir, destination)
+    root_identity(root, personal=True)
+    run_usage.private_directory(inventory_dir)
+    with (inventory_dir / ".collection.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        completed = inventory_dir / f"{basename}.jsonl"
+        fd = os.open(completed, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as target, source.open("rb") as personal:
+                shutil.copyfileobj(personal, target, length=1024**2)
+                target.flush()
+                os.fsync(target.fileno())
+            with redirect_stdout(sys.stderr):
+                result = usage.publish(SimpleNamespace(
+                    completed=True, input=str(completed), root=str(root), output=str(destination),
+                    snapshot_at=snapshot, nightly_run_id=args.nightly_run_id,
+                    unused_days=90, notice_days=30, fss_usage=args.fss_usage,
+                    fss_carry_forward=getattr(args, "fss_carry_forward", False),
+                ))
+            if result:
+                raise ValueError("personal-only report publication failed")
+        except BaseException:
+            completed.unlink(missing_ok=True)
+            raise
+        run_usage.write_manifest(inventory_dir / "latest.json", {
+            "status": "complete", "snapshot_at": snapshot,
+            "published_at": datetime.now(UTC).isoformat(), "root": str(root),
+            "inventory": str(completed), "report": str(destination), "revision": revision,
+            "report_bytes": destination.stat().st_size,
+            **{f"report_{key}": value for key, value in run_usage.report_counts(destination).items()},
+        })
+        run_usage.prune_inventories(inventory_dir, completed)
 
 
 def scan_root(db, root, personal, args, scratch, inventory, scanner, run_id):
@@ -76,7 +105,7 @@ def scan_root(db, root, personal, args, scratch, inventory, scanner, run_id):
         return coverage, None
     stamp = datetime.now(UTC)
     coverage["snapshot_at"] = stamp.isoformat()
-    source = Path(scratch) / "root.jsonl"
+    source = Path(scratch) / ("personal.jsonl" if personal else "root.jsonl")
     source.touch(mode=0o600)
     offset = inventory.tell()
     db.execute("SAVEPOINT scanned_root")
@@ -113,7 +142,8 @@ def scan_root(db, root, personal, args, scratch, inventory, scanner, run_id):
         print(f"usage: root {root} is {coverage['status']}: {error}", file=sys.stderr)
     finally:
         db.execute("RELEASE scanned_root")
-        source.unlink(missing_ok=True)
+        if not personal or counts is None:
+            source.unlink(missing_ok=True)
     return coverage, counts
 
 
@@ -129,9 +159,16 @@ def collect(args):
     personal_root = Path(args.root).absolute()
     if str(personal_root) != args.root or personal_root == Path("/") or personal_root in mapped:
         raise ValueError("personal root must be a distinct canonical absolute path")
-    inventory_dir = private_location(Path(args.inventory_dir))
+    inventory_dir = private_location(Path(args.inventory_dir)).resolve()
     output = private_location(Path(args.output))
-    private_location(Path(tempfile.gettempdir()))
+    temporary_root = private_location(Path(tempfile.gettempdir())).resolve()
+    if (not inventory_dir.is_relative_to(temporary_root) or inventory_dir == temporary_root
+            or inventory_dir.is_relative_to(personal_root)):
+        raise ValueError("mapped inventory must use a private job-local temporary directory")
+    legacy = getattr(args, "legacy_inventory_dir", None)
+    legacy = private_location(Path(legacy)) if legacy else None
+    if legacy is not None:
+        legacy_locations(personal_root, legacy, output)
     run_usage.private_directory(inventory_dir)
     if getattr(args, "fss_usage", None) and getattr(args, "fss_carry_forward", False):
         raise ValueError("pass either --fss-usage or --fss-carry-forward")
@@ -209,9 +246,11 @@ def collect(args):
                         print(f"usage: nightly records staging failed: {error}", file=sys.stderr)
                     else:
                         payload.update(records_stage_status="staged", report=str(directory / "usage.sqlite3"))
-                if personal_counts is not None:
+                if personal_counts is not None and legacy is not None:
                     try:
-                        publish_legacy(report, output)
+                        publish_legacy(Path(scratch) / "personal.jsonl", legacy, output,
+                                       personal_root, coverage[0]["snapshot_at"], basename,
+                                       payload["revision"], args)
                     except (OSError, ValueError) as error:
                         payload["legacy_report_status"] = "failed"
                         print(f"usage: personal report retained: {error}", file=sys.stderr)

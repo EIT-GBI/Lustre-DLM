@@ -181,15 +181,26 @@ lustre-dlm-usage --root /mnt/lustre/users/OWNER \
     --additional-root '/mnt/lustre/projects/Project alpha' \
     --additional-root /mnt/lustre/shared/team \
     --inventory-dir "$TMPDIR/owner-inventory" \
+    --legacy-inventory-dir /mnt/lustre/users/OWNER/.gbi/inventory \
     --output /mnt/lustre/users/OWNER/.gbi/usage.sqlite3 \
     --nightly-run-id "$NIGHTLY_RUN_ID" --stage-records
 ```
 
 Additional roots require the nightly run UUID, a Slurm job and the existing
-records prolog. Use private job-local inventory storage when the personal root
-is absent or not owned by the caller. The established personal inventory path
-can still be used when available. Without additional roots, the existing
-single-root CLI, report schema and failure behaviour are unchanged.
+records prolog. `--inventory-dir` must always be a private job-local directory
+beneath `TMPDIR`, outside the personal root. Combined raw data, SQLite and the
+combined manifest remain job-local or sealed; they never enter the legacy
+personal files. Without additional roots, the existing single-root CLI, report
+schema and failure behaviour are unchanged.
+
+Optionally pass `--legacy-inventory-dir` when the established personal location
+is safe and writable. Both this path and `--output` must stay beneath the
+canonical personal root, without symlink aliases. The existing personal-only
+builder reuses the captured personal raw stream, with no second scan. It creates
+a fresh SQLite database, personal raw inventory and personal `latest.json`
+under the existing legacy lock. No mapped path enters these files, including
+unused SQLite pages. Omit the option to retain every old personal file. Absent
+or unusable personal input also retains the old files.
 
 The combined SQLite retains the personal `directories` table and FSS accounting.
 It adds `lifecycle_roots(root_path, snapshot_at, status)` and a `root_path` column
