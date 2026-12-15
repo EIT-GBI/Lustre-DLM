@@ -4,17 +4,23 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import uuid
+
+RECORDS_ROOT = Path("/var/tmp/prefect-records")
+MAX_RECORD_BYTES = 50 * 1024**3
 
 
 def private_directory(path: Path) -> None:
@@ -70,6 +76,46 @@ def write_manifest(manifest: Path, payload: dict) -> None:
         raise
 
 
+def stage_records(directory: Path, job_id: int, run_id: str, report: Path, inventory: Path) -> None:
+    """Close and checksum both files before leaving the job-local completion marker."""
+    uid = os.getuid()
+    info = directory.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("records input directory is not private to the job owner")
+    files = {}
+    for kind, source, name in (
+        ("usage", report, "usage.sqlite3"), ("inventory", inventory, "inventory.jsonl"),
+    ):
+        with source.open("rb") as source_file:
+            original = os.fstat(source_file.fileno())
+            length = original.st_size
+            if not 0 < length <= MAX_RECORD_BYTES:
+                raise ValueError(f"{kind} has an unsupported single-request size")
+            checksum = hashlib.sha256()
+            copied = 0
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            with os.fdopen(os.open(directory / name, flags, 0o600), "wb") as staged:
+                while chunk := source_file.read(1024**2):
+                    copied += len(chunk)
+                    if copied > length:
+                        raise ValueError(f"{kind} grew while preparing the handoff")
+                    staged.write(chunk)
+                    checksum.update(chunk)
+                staged.flush()
+                os.fsync(staged.fileno())
+            if copied != length:
+                raise ValueError(f"{kind} became short while preparing the handoff")
+            current = source.stat()
+            if (original.st_dev, original.st_ino, original.st_mtime_ns, original.st_ctime_ns) != (
+                current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns,
+            ):
+                raise ValueError(f"{kind} changed while preparing the handoff")
+        files[kind] = {"bytes": length, "sha256": base64.b64encode(checksum.digest()).decode("ascii")}
+    write_manifest(directory / "complete.json", {
+        "schema_version": 1, "job_id": job_id, "run_id": run_id, "uid": uid, "files": files,
+    })
+
+
 def run(args) -> Path:
     """Scan under the owner's lock, publish the report, then advance latest.json."""
     project = Path(__file__).resolve().parents[1]
@@ -88,6 +134,12 @@ def run(args) -> Path:
     stat_command = Path(args.stat_command or project / "stat_srun").resolve()
     publisher = Path(args.publisher or project / "pipelines" / "usage.py").resolve()
     nightly_run_id = getattr(args, "nightly_run_id", None)
+    records_job_id = None
+    if getattr(args, "stage_records", False):
+        nightly_run_id = str(uuid.UUID(nightly_run_id or ""))
+        records_job_id = int(os.environ.get("SLURM_JOB_ID", "0"))
+        if records_job_id <= 0:
+            raise ValueError("records staging requires a Slurm job ID")
 
     with lock_path.open("a+", encoding="utf-8") as lock:
         try:
@@ -127,6 +179,17 @@ def run(args) -> Path:
                 "report_bytes": output.stat().st_size,
                 **{f"report_{key}": value for key, value in report_counts(output).items()},
             }
+            if records_job_id is not None:
+                payload["records_stage_status"] = "incomplete"
+                if payload.get("report_status") == "complete":
+                    try:
+                        directory = RECORDS_ROOT / str(records_job_id) / "input"
+                        stage_records(directory, records_job_id, nightly_run_id, output, completed)
+                    except (OSError, ValueError) as error:
+                        print(f"usage: nightly records staging failed: {error}", file=sys.stderr)
+                        payload["records_stage_status"] = "failed"
+                    else:
+                        payload["records_stage_status"] = "staged"
             write_manifest(manifest, payload)
             prune_inventories(inventory_dir, completed)
             return manifest
@@ -147,6 +210,7 @@ def main() -> int:
     parser.add_argument("--inventory-dir", required=True, help="private completed inventories and manifest")
     parser.add_argument("--output", required=True, help="owner-scoped SQLite usage report")
     parser.add_argument("--nightly-run-id", help="add lifecycle rows for this Prefect run UUID")
+    parser.add_argument("--stage-records", action="store_true", help="stage a complete report for the Slurm epilog")
     parser.add_argument("--fss-usage", help="owner-scoped OCI FSS usage JSON")
     parser.add_argument("--fss-carry-forward", action="store_true",
                         help="FSS lookup failed this week: keep the previous FSS values")

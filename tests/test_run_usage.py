@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import json
 import os
 import sqlite3
@@ -109,6 +111,33 @@ class RunUsage(unittest.TestCase):
                 run_usage.run(self.args)
         finally:
             lock.close()
+
+    def test_records_marker_describes_only_closed_job_local_files(self):
+        spool = self.base / "input"
+        spool.mkdir(mode=0o700)
+        self.output.write_bytes(b"usage fixture")
+        inventory = self.base / "raw.jsonl"
+        inventory.write_bytes(b'{"path":"somewhere"}\n')
+        run_id = "00000000-0000-4000-8000-000000000015"
+        run_usage.stage_records(spool, 310, run_id, self.output, inventory)
+
+        marker = json.loads((spool / "complete.json").read_text())
+        self.assertEqual((marker["job_id"], marker["uid"], marker["run_id"]), (310, os.getuid(), run_id))
+        for kind, name in {"usage": "usage.sqlite3", "inventory": "inventory.jsonl"}.items():
+            content = (spool / name).read_bytes()
+            digest = base64.b64encode(hashlib.sha256(content).digest()).decode()
+            self.assertEqual(marker["files"][kind], {"bytes": len(content), "sha256": digest})
+
+    def test_records_staging_does_not_emit_a_marker_on_an_oversized_inventory(self):
+        spool = self.base / "input"
+        spool.mkdir(mode=0o700)
+        self.output.write_bytes(b"ok")
+        inventory = self.base / "raw.jsonl"
+        inventory.write_bytes(b"over limit")
+        with patch.object(run_usage, "MAX_RECORD_BYTES", 2):
+            with self.assertRaisesRegex(ValueError, "unsupported single-request size"):
+                run_usage.stage_records(spool, 310, "00000000-0000-4000-8000-000000000015", self.output, inventory)
+        self.assertFalse((spool / "complete.json").exists())
 
 
 if __name__ == "__main__":
