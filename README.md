@@ -165,6 +165,69 @@ For development, use `.venv/bin/python pipelines/run_usage.py` with the same
 arguments after installing the `usage` extra. The production wrapper sets
 `LUSTRE_DLM_PYTHON` and `LUSTRE_DLM_REVISION`.
 
+### Explicit mapped project and shared roots
+
+The sealed nightly path accepts repeated `--additional-root` options. The
+collector supplies the owner's current root assignments; DLM neither discovers
+assignments nor changes access. Run every scan as the same owner within the
+existing allocation. Each extra root must be an exact immediate
+`/mnt/lustre/projects/<name>` or `/mnt/lustre/shared/<name>` path, with one
+printable component (spaces and Unicode are accepted), excluding `.`, `..` and
+names beginning `.gbi`. Duplicate roots are rejected. An alias, missing or
+inaccessible root is recorded as unavailable; DLM writes nothing into these roots.
+
+```sh
+lustre-dlm-usage --root /mnt/lustre/users/OWNER \
+    --additional-root '/mnt/lustre/projects/Project alpha' \
+    --additional-root /mnt/lustre/shared/team \
+    --inventory-dir "$TMPDIR/owner-inventory" \
+    --output /mnt/lustre/users/OWNER/.gbi/usage.sqlite3 \
+    --nightly-run-id "$NIGHTLY_RUN_ID" --stage-records
+```
+
+Additional roots require the nightly run UUID, a Slurm job and the existing
+records prolog. Use private job-local inventory storage when the personal root
+is absent or not owned by the caller. The established personal inventory path
+can still be used when available. Without additional roots, the existing
+single-root CLI, report schema and failure behaviour are unchanged.
+
+The combined SQLite retains the personal `directories` table and FSS accounting.
+It adds `lifecycle_roots(root_path, snapshot_at, status)` and a `root_path` column
+to `lifecycle_files`, matching the combined report contract. Each root has its
+own scan-start timestamp and `complete`, `partial` or `unavailable` coverage;
+unavailable timestamps are null. Lifecycle rows for mapped roots keep their
+actual contributor UID/GID, including files owned by other users. Existing age,
+file-type and exclusion rules still apply. SQLite schema/lifecycle versions
+remain 1; raw stat inventory schema remains 2. The raw JSONL combines the
+validated, completed root streams without changing their stat fields.
+
+A denied directory makes its root partial. A failed scan or malformed stream
+discards that root's staged rows and raw bytes; other roots continue. Readers
+must use complete per-root coverage. Global usage metadata still describes
+personal Lustre: when unavailable, `status=unavailable`, no personal counts are
+invented, and the old personal file is retained. Fresh UID-bound `--fss-usage`
+or the existing dated `--fss-carry-forward` observation remains in the sealed
+report even then. A local legacy publication failure does not prevent staging.
+
+The manifest keeps `root` as the configured personal root and adds
+`records_roots: [{root, snapshot_at, status}, ...]`. `report_status` describes
+personal coverage; `legacy_report_status` is `published`, `retained` or `failed`.
+`records_stage_status`, run ID and report schema fields keep their existing
+meanings. `report` names the staged database only when staging succeeds. The
+same two closed files and one unchanged v1 completion marker bind checksums to
+the owner UID, Slurm job and nightly run. No available inventory means no staged
+records. No module, deployment or access change is included in this source.
+
+Run the synthetic mapped-root and publisher checks from the repository root:
+
+```sh
+UV_CACHE_DIR="${TMPDIR:-/tmp}/lustre-dlm-test-cache" PYTHONDONTWRITEBYTECODE=1 \
+    uv run --no-project --python 3.14 --with pytest --with duckdb python -m pytest \
+    -p no:cacheprovider -o addopts= tests/test_owner_roots.py tests/test_usage.py tests/test_run_usage.py
+```
+
+### Collection and sizing
+
 - **Collection.** A lock in the owner's private inventory directory (0700)
   allows one run at a time. The scanner writes a temporary JSONL. After a
   successful scan, the runner renames the inventory and publishes the report.

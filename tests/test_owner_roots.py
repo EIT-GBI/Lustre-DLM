@@ -1,0 +1,295 @@
+"""Mapped-root collection through the normal runner with synthetic stat streams."""
+
+import base64
+import errno
+import hashlib
+import json
+import os
+import sqlite3
+import stat
+import subprocess
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from pipelines import owner_roots, run_usage
+
+PERSONAL = "/mnt/lustre/users/alice"
+PROJECT = "/mnt/lustre/projects/Project α"
+SHARED = "/mnt/lustre/shared/team"
+RUN = "00000000-0000-4000-8000-000000000015"
+OLD = 1_000_000_000_000_000_001
+
+
+def entry(path, **overrides):
+    return {
+        "name": Path(path).name, "path": path, "code": 0, "st_size": 7,
+        "st_mode": stat.S_IFREG | 0o640, "st_uid": os.getuid(), "st_gid": os.getgid(),
+        "st_nlink": 1, "st_ino": (1 << 64) - 1,
+        "st_atime": OLD / 10**9, "st_mtime": OLD / 10**9, "st_ctime": OLD / 10**9,
+        "st_atime_ns": OLD, "st_mtime_ns": OLD - 1, "st_ctime_ns": OLD - 2,
+        **overrides,
+    }
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    roots = {
+        root: [entry(root, st_mode=stat.S_IFDIR | 0o750), entry(root + "/old")]
+        for root in (PERSONAL, PROJECT, SHARED)
+    }
+    calls = []
+    unavailable = set()
+    failed = set()
+    spool = tmp_path / "records" / "310" / "input"
+    spool.mkdir(mode=0o700, parents=True)
+    monkeypatch.setenv("SLURM_JOB_ID", "310")
+    monkeypatch.setattr(run_usage, "RECORDS_ROOT", tmp_path / "records")
+    monkeypatch.setattr(run_usage, "revision", lambda _: "fixture-revision")
+
+    def identity(root, _personal):
+        if str(root) in unavailable:
+            raise PermissionError(errno.EACCES, "denied")
+        return 1, 2
+
+    def scan(argv, **_kwargs):
+        root = next(arg.removeprefix("--prefix=") for arg in argv if arg.startswith("--prefix="))
+        output = Path(next(arg.removeprefix("--outfile=") for arg in argv if arg.startswith("--outfile=")))
+        calls.append((root, output))
+        output.write_text("".join(json.dumps(row) + "\n" for row in roots[root]), encoding="utf-8")
+        if root in failed:
+            raise subprocess.CalledProcessError(1, argv)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(owner_roots, "root_identity", identity)
+    monkeypatch.setattr(owner_roots.subprocess, "run", scan)
+    args = SimpleNamespace(
+        root=PERSONAL, additional_root=[PROJECT, SHARED], nightly_run_id=RUN, stage_records=True,
+        inventory_dir=str(tmp_path / "inventory"), output=str(tmp_path / "legacy" / "usage.sqlite3"),
+        fss_usage=None, fss_carry_forward=False, stat_command=str(tmp_path / "stat_srun"),
+        threads=4, processes=1, nodes=1,
+    )
+    return SimpleNamespace(args=args, roots=roots, unavailable=unavailable, failed=failed,
+                           calls=calls, spool=spool, base=tmp_path)
+
+
+def collect(world):
+    return json.loads(run_usage.run(world.args).read_text())
+
+
+def test_mixed_uid_roots_share_one_sealed_report_and_keep_personal_totals(world):
+    contributor = os.getuid() + 1
+    world.roots[PROJECT].append(entry(PROJECT + "/contributor", st_uid=contributor, st_gid=5678))
+    world.roots[SHARED].append(entry(SHARED + "/other", st_uid=contributor, st_gid=6789))
+    world.roots[PERSONAL].append(entry(PERSONAL + "/foreign", st_uid=contributor))
+    fss = world.base / "fss.json"
+    fss.write_text(json.dumps({"owner_uid": os.getuid(), "observed_at": "2026-01-01T00:00:00Z",
+                               "used_bytes": 123, "limit_bytes": 456}))
+    world.args.fss_usage = str(fss)
+    manifest = collect(world)
+    assert [root for root, _ in world.calls] == [PERSONAL, PROJECT, SHARED]
+    assert all(path.parent != Path(root) for root, path in world.calls)
+    assert manifest["root"] == PERSONAL and manifest["report_status"] == "complete"
+    assert manifest["records_stage_status"] == "staged"
+    assert manifest["legacy_report_status"] == "published"
+    assert [row["status"] for row in manifest["records_roots"]] == ["complete"] * 3
+    assert (manifest["report_entries"], manifest["report_apparent_bytes"]) == ("3", "21")
+    assert (manifest["report_nightly_run_id"], manifest["report_lifecycle_schema_version"],
+            manifest["report_inventory_schema_version"]) == (RUN, "1", "2")
+    with closing(sqlite3.connect(world.spool / "usage.sqlite3")) as db:
+        metadata = dict(db.execute("SELECT * FROM metadata"))
+        assert metadata["fss_used_bytes"] == "123" and metadata["fss_limit_bytes"] == "456"
+        assert db.execute("SELECT apparent_bytes, entries FROM directories WHERE path='.'").fetchone() == (21, 3)
+        rows = {path: (root, uid, gid, inode, atime) for path, root, uid, gid, inode, atime in
+                db.execute("SELECT path, root_path, uid, gid, inode, atime FROM lifecycle_files")}
+        assert PERSONAL + "/foreign" not in rows
+        assert rows[PROJECT + "/contributor"][:3] == (PROJECT, contributor, 5678)
+        assert rows[SHARED + "/other"][:3] == (SHARED, contributor, 6789)
+        assert rows[PROJECT + "/contributor"][3:] == (-1, "2001-09-09T01:46:40.000000001Z")
+        assert set(db.execute("SELECT root_path, status FROM lifecycle_roots")) == {
+            (PERSONAL, "complete"), (PROJECT, "complete"), (SHARED, "complete"),
+        }
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    marker = json.loads((world.spool / "complete.json").read_text())
+    assert (marker["schema_version"], marker["run_id"], marker["uid"], marker["job_id"]) == (1, RUN, os.getuid(), 310)
+    for kind, name in {"usage": "usage.sqlite3", "inventory": "inventory.jsonl"}.items():
+        raw = (world.spool / name).read_bytes()
+        assert marker["files"][kind] == {"bytes": len(raw), "sha256": base64.b64encode(hashlib.sha256(raw).digest()).decode()}
+        assert stat.S_IMODE((world.spool / name).stat().st_mode) == 0o600
+    assert Path(world.args.output).read_bytes() == (world.spool / "usage.sqlite3").read_bytes()
+    raw = [json.loads(line) for line in (world.spool / "inventory.jsonl").read_text().splitlines()]
+    assert len(raw) == 9 and {row["st_uid"] for row in raw} == {os.getuid(), contributor}
+
+
+def test_denied_root_and_partial_root_do_not_hide_complete_personal_coverage(world):
+    world.unavailable.add(SHARED)
+    world.roots[PROJECT].append(entry(PROJECT + "/denied", code=errno.EACCES, st_mode=stat.S_IFDIR | 0o700))
+    manifest = collect(world)
+    assert manifest["records_roots"][-1] == {"root": SHARED, "snapshot_at": None, "status": "unavailable"}
+    assert [row["status"] for row in manifest["records_roots"]] == ["complete", "partial", "unavailable"]
+    assert manifest["records_stage_status"] == "staged"
+    assert [root for root, _ in world.calls] == [PERSONAL, PROJECT]
+
+
+def test_team_only_recipient_retains_old_personal_report_and_fss_observation(world):
+    world.unavailable.add(PERSONAL)
+    output = Path(world.args.output)
+    output.parent.mkdir()
+    with closing(sqlite3.connect(output)) as db:
+        db.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT)")
+        db.executemany("INSERT INTO metadata VALUES (?, ?)", [
+            ("owner_uid", str(os.getuid())), ("fss_used_bytes", "123"),
+            ("fss_observed_at", "2026-01-01T00:00:00+00:00"),
+        ])
+        db.commit()
+    previous = output.read_bytes()
+    world.args.fss_carry_forward = True
+    manifest = collect(world)
+    assert output.read_bytes() == previous
+    assert manifest["report_status"] == "unavailable"
+    assert manifest["legacy_report_status"] == "retained"
+    assert manifest["records_stage_status"] == "staged"
+    assert manifest["records_roots"][0] == {"root": PERSONAL, "snapshot_at": None, "status": "unavailable"}
+    assert "report_entries" not in manifest and "report_apparent_bytes" not in manifest
+    with closing(sqlite3.connect(world.spool / "usage.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM directories").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM lifecycle_files").fetchone() == (2,)
+        metadata = dict(db.execute("SELECT * FROM metadata"))
+        assert metadata["status"] == "unavailable" and metadata["snapshot_at"] == ""
+        assert metadata["fss_used_bytes"] == "123" and "fss_lookup_failed_at" in metadata
+
+
+def test_team_only_recipient_keeps_fresh_uid_bound_fss_without_personal_output(world):
+    world.unavailable.add(PERSONAL)
+    fss = world.base / "fss.json"
+    fss.write_text(json.dumps({"owner_uid": os.getuid(), "observed_at": "2026-01-01T00:00:00Z",
+                               "used_bytes": 123}))
+    world.args.fss_usage = str(fss)
+    manifest = collect(world)
+    assert manifest["legacy_report_status"] == "retained"
+    assert not Path(world.args.output).parent.exists()
+    with closing(sqlite3.connect(world.spool / "usage.sqlite3")) as db:
+        metadata = dict(db.execute("SELECT * FROM metadata"))
+        assert metadata["fss_used_bytes"] == "123"
+        assert metadata["fss_observed_at"] == manifest["report_fss_observed_at"]
+        assert "entries" not in metadata and "apparent_bytes" not in metadata
+
+
+@pytest.mark.parametrize("failure", ["scan", "malformed", "unrelated", "missing_root", "duplicate"])
+def test_failed_root_discards_its_rows_and_raw_input_while_other_roots_continue(world, failure):
+    if failure == "scan":
+        world.failed.add(PROJECT)
+    elif failure == "malformed":
+        world.roots[PROJECT].append(entry(PROJECT + "/bad", st_uid=None))
+    elif failure == "unrelated":
+        world.roots[PROJECT].append(entry("/mnt/lustre/projects/other/secret"))
+    elif failure == "missing_root":
+        del world.roots[PROJECT][0]
+    else:
+        world.roots[PROJECT].append(world.roots[PROJECT][1])
+    manifest = collect(world)
+    assert [row["status"] for row in manifest["records_roots"]] == ["complete", "partial", "complete"]
+    with closing(sqlite3.connect(world.spool / "usage.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM lifecycle_files WHERE root_path=?", (PROJECT,)).fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM lifecycle_files").fetchone() == (2,)
+    assert PROJECT.encode() not in (world.spool / "inventory.jsonl").read_bytes()
+    assert not list(Path(world.args.inventory_dir).glob(".lustre-*.jsonl"))
+
+
+def test_no_available_roots_cannot_claim_staged_records(world):
+    world.unavailable.update(world.roots)
+    manifest = collect(world)
+    assert not world.calls
+    assert manifest["records_stage_status"] == "incomplete"
+    assert manifest["report"] is None
+    assert not (world.spool / "complete.json").exists()
+    assert not Path(world.args.output).exists()
+
+
+def test_legacy_write_failure_does_not_prevent_sealed_records(world, monkeypatch):
+    def full(*_args):
+        raise OSError(errno.EDQUOT, "quota exceeded")
+    monkeypatch.setattr(owner_roots, "publish_legacy", full)
+    manifest = collect(world)
+    assert manifest["legacy_report_status"] == "failed"
+    assert manifest["records_stage_status"] == "staged"
+
+
+def test_staging_failure_is_not_reported_as_a_sealed_publication(world, monkeypatch):
+    monkeypatch.setattr(run_usage, "MAX_RECORD_BYTES", 2)
+    manifest = collect(world)
+    assert manifest["records_stage_status"] == "failed" and manifest["report"] is None
+    assert manifest["legacy_report_status"] == "published"
+    assert not (world.spool / "complete.json").exists()
+
+
+def test_normal_cli_accepts_repeated_additional_roots(world, monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", [
+        "lustre-dlm-usage", "--root", PERSONAL, "--inventory-dir", world.args.inventory_dir,
+        "--output", world.args.output, "--additional-root", PROJECT, "--additional-root", SHARED,
+        "--nightly-run-id", RUN, "--stage-records", "--stat-command", world.args.stat_command,
+    ])
+    assert run_usage.main() == 0
+    assert json.loads(Path(capsys.readouterr().out.strip()).read_text())["records_stage_status"] == "staged"
+
+
+@pytest.mark.parametrize("root", [
+    "/mnt/lustre/projects", "/mnt/lustre/shared/x/y", "/mnt/lustre/projects/../x",
+    "/mnt/lustre/projects/./x", "/mnt/lustre/projects/x/", "/mnt/lustre/projects//x",
+    "/mnt/lustre/projects/.gbi-hidden", "/mnt/lustre/shared/a\nb", "relative",
+    "/mnt/lustre/users/alice", "/mnt/lustre/projects/..",
+])
+def test_invalid_root_policy_fails_before_any_scan(world, root):
+    world.args.additional_root = [root]
+    with pytest.raises(ValueError, match="canonical project/shared roots"):
+        collect(world)
+    assert not world.calls
+
+
+def test_root_alias_and_foreign_personal_owner_are_unavailable(tmp_path, monkeypatch):
+    target = tmp_path / "real"
+    target.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="canonical"):
+        owner_roots.root_identity(alias, personal=False)
+    assert owner_roots.root_identity(target, personal=False) == (target.stat().st_dev, target.stat().st_ino)
+    actual_uid = os.getuid()
+    monkeypatch.setattr(owner_roots.os, "getuid", lambda: actual_uid + 1)
+    with pytest.raises(ValueError, match="canonical"):
+        owner_roots.root_identity(target, personal=True)
+    assert owner_roots.root_identity(target, personal=False) == (target.stat().st_dev, target.stat().st_ino)
+
+
+def test_duplicate_root_or_missing_records_context_cannot_start_a_scan(world):
+    world.args.additional_root = [PROJECT, PROJECT]
+    with pytest.raises(ValueError, match="distinct"):
+        collect(world)
+    world.args.additional_root = [PROJECT]
+    world.args.stage_records = False
+    with pytest.raises(ValueError, match="stage-records"):
+        collect(world)
+    assert not world.calls
+
+
+def test_mapped_scan_preserves_exclusions_without_filtering_contributor_uid(world):
+    for name in (".gbi-secrets/a", "containers/image", ".prefect-dev/a"):
+        world.roots[PROJECT].append(entry(PROJECT + "/" + name, st_uid=os.getuid() + 1))
+    world.roots[PROJECT].append(entry(PROJECT + "/projects/ordinary", st_uid=os.getuid() + 1))
+    world.roots[PROJECT].append(entry(PROJECT + "/hardlink", st_uid=os.getuid() + 1, st_nlink=2))
+    collect(world)
+    with closing(sqlite3.connect(world.spool / "usage.sqlite3")) as db:
+        assert set(db.execute("SELECT path, skip_reason FROM lifecycle_files WHERE root_path=?", (PROJECT,))) == {
+            (PROJECT + "/old", None), (PROJECT + "/projects/ordinary", None),
+            (PROJECT + "/hardlink", "multiple_links"),
+        }
+
+
+@pytest.mark.parametrize("field", ["inventory_dir", "output"])
+def test_output_paths_cannot_write_into_mapped_storage(world, field):
+    setattr(world.args, field, PROJECT + "/private")
+    with pytest.raises(ValueError, match="outside project/shared roots"):
+        collect(world)
+    assert not world.calls
