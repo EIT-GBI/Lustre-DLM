@@ -118,6 +118,14 @@ def stage_records(directory: Path, job_id: int, run_id: str, report: Path, inven
 
 def run(args) -> Path:
     """Scan under the owner's lock, publish the report, then advance latest.json."""
+    if getattr(args, "additional_root", None):
+        if __package__:
+            from .owner_roots import collect
+        else:
+            from owner_roots import collect
+        return collect(args)
+    if getattr(args, "legacy_inventory_dir", None):
+        raise ValueError("--legacy-inventory-dir requires --additional-root")
     project = Path(__file__).resolve().parents[1]
     owner_root = Path(args.root).resolve(strict=True)
     if not owner_root.is_dir() or owner_root.stat().st_uid != os.getuid():
@@ -207,7 +215,10 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _terminate)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, help="owner's canonical Lustre root")
+    parser.add_argument("--additional-root", action="append", default=[],
+                        help="mapped canonical project/shared root; repeat for each root")
     parser.add_argument("--inventory-dir", required=True, help="private completed inventories and manifest")
+    parser.add_argument("--legacy-inventory-dir", help="optional personal-only inventory publication for mapped runs")
     parser.add_argument("--output", required=True, help="owner-scoped SQLite usage report")
     parser.add_argument("--nightly-run-id", help="add lifecycle rows for this Prefect run UUID")
     parser.add_argument("--stage-records", action="store_true", help="stage a complete report for the Slurm epilog")

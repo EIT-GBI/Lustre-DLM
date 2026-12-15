@@ -27,8 +27,8 @@ CREATE TABLE directories (
 """
 
 LIFECYCLE_SCHEMA = """
-CREATE TABLE lifecycle_files (
-    path TEXT PRIMARY KEY, parent_path TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS lifecycle_files (
+    path TEXT PRIMARY KEY, {root_column}parent_path TEXT NOT NULL, size_bytes INTEGER NOT NULL,
     mode INTEGER NOT NULL, uid INTEGER NOT NULL, gid INTEGER NOT NULL,
     nlink INTEGER NOT NULL, inode INTEGER NOT NULL, atime TEXT NOT NULL,
     mtime TEXT NOT NULL, ctime TEXT NOT NULL, last_used TEXT NOT NULL, skip_reason TEXT
@@ -244,18 +244,47 @@ def utc_timestamp(nanoseconds):
     return f"{whole[:19]}.{fraction:09d}Z"
 
 
-def write_lifecycle(db, source, root, cutoff):
-    """Copy old regular files belonging to this UID from the same validated inventory."""
+def create_lifecycle(db, per_root=False):
+    db.execute(LIFECYCLE_SCHEMA.format(
+        root_column="root_path TEXT NOT NULL, " if per_root else "",
+    ))
+
+
+def index_lifecycle(db):
+    """Build indexes after the bounded inserts, once for the combined report."""
+    db.execute("CREATE INDEX IF NOT EXISTS lifecycle_files_last_used ON lifecycle_files(last_used)")
+    db.execute("CREATE INDEX IF NOT EXISTS lifecycle_files_parent ON lifecycle_files(parent_path)")
+
+
+def lifecycle_policy(run_id, stamp, unused_days=90, notice_days=30):
+    run_id = str(UUID(run_id))
+    if not 0 <= notice_days < unused_days:
+        raise ValueError("notice days must be nonnegative and shorter than unused days")
+    # Include files that could enter the notice window before the report is stale.
+    cutoff = stamp.astimezone(timezone.utc) - timedelta(days=unused_days - notice_days - 1)
+    return {
+        "nightly_run_id": run_id, "lifecycle_schema_version": "1",
+        "inventory_schema_version": "2", "unused_days": str(unused_days),
+        "notice_days": str(notice_days),
+    }, cutoff
+
+
+def write_lifecycle(db, source, root, cutoff, *, per_root=False, all_uids=False):
+    """Copy old regular files, preserving contributor identities for mapped roots."""
     missing = " OR ".join(f"{column} IS NULL" for column in LIFECYCLE_COLUMNS)
     if source.execute(f"SELECT 1 FROM selected WHERE code = 0 AND ({missing}) LIMIT 1").fetchone():
         raise ValueError("inventory is missing lifecycle stat fields")
     since_epoch = cutoff - EPOCH
     cutoff_ns = (since_epoch.days * 86400 + since_epoch.seconds) * NANOSECONDS
     cutoff_ns += since_epoch.microseconds * 1000
-    db.execute(LIFECYCLE_SCHEMA)
+    create_lifecycle(db, per_root)
+    root_column = "$root AS root_path, " if per_root else ""
+    exclusions = r"(^|/)\.gbi|(^|/)\.prefect-dev(/|$)|^containers(/|$)"
+    if not all_uids:
+        exclusions += r"|^(projects|shared)(/|$)"
     # Preserve the inode's unsigned bits in SQLite's signed INTEGER.
-    cursor = source.execute(r"""
-        SELECT path, regexp_replace(path, '/[^/]*$', '') AS parent, st_size, st_mode,
+    cursor = source.execute(f"""
+        SELECT path, {root_column}regexp_replace(path, '/[^/]*$', '') AS parent, st_size, st_mode,
                st_uid, st_gid, st_nlink,
                CASE WHEN st_ino > 9223372036854775807
                     THEN st_ino::HUGEINT - 18446744073709551616 ELSE st_ino END,
@@ -264,22 +293,25 @@ def write_lifecycle(db, source, root, cutoff):
                CASE WHEN st_nlink <> 1 THEN 'multiple_links'
                     WHEN octet_length(encode(path)) + 10 > 1024 THEN 'oversized_key' END
         FROM selected
-        WHERE code = 0 AND st_uid = $uid AND (st_mode & $file_type) = $regular
+        WHERE code = 0 AND ($all_uids OR st_uid = $uid) AND (st_mode & $file_type) = $regular
           AND path <> $root AND last_used <= $cutoff
-          AND NOT regexp_matches(substr(path, length($root) + 2),
-                                 '(^|/)\.gbi|(^|/)\.prefect-dev(/|$)|^(projects|shared|containers)(/|$)')
+          AND NOT regexp_matches(substr(path, length($root) + 2), $exclusions)
     """, {"root": root, "uid": os.getuid(), "file_type": 0o170000,
-          "regular": stat.S_IFREG, "cutoff": cutoff_ns})
+          "regular": stat.S_IFREG, "cutoff": cutoff_ns, "all_uids": all_uids,
+          "exclusions": exclusions})
+    timestamp_start = 9 if per_root else 8
+    placeholders = ", ".join("?" for _ in range(14 if per_root else 13))
     while batch := cursor.fetchmany(1000):
         db.executemany(
-            "INSERT INTO lifecycle_files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ((*row[:8], *(utc_timestamp(value) for value in row[8:12]), row[12]) for row in batch),
+            f"INSERT INTO lifecycle_files VALUES ({placeholders})",
+            ((*row[:timestamp_start], *(utc_timestamp(value) for value in
+               row[timestamp_start:timestamp_start + 4]), row[-1]) for row in batch),
         )
-    db.execute("CREATE INDEX lifecycle_files_last_used ON lifecycle_files(last_used)")
-    db.execute("CREATE INDEX lifecycle_files_parent ON lifecycle_files(parent_path)")
+    if not per_root:
+        index_lifecycle(db)
 
 
-def aggregate(db, files, root, scratch, lifecycle_cutoff=None):
+def aggregate(db, files, root, scratch, lifecycle_cutoff=None, *, per_root=False, personal=True):
     """Build subtree totals in SQLite and reconcile the root with the inventory."""
     try:
         import duckdb
@@ -301,11 +333,23 @@ def aggregate(db, files, root, scratch, lifecycle_cutoff=None):
         if missing := schema.keys() - columns:
             raise ValueError(f"inventory is missing columns: {', '.join(sorted(missing))}")
         select_inventory(source, root, lifecycle_cutoff is not None)
+        if per_root and source.execute(
+            "SELECT 1 FROM inventory WHERE path IS NULL OR NOT "
+            "(path = ? OR starts_with(path, ?)) LIMIT 1", [root, root + "/"],
+        ).fetchone():
+            raise ValueError("root inventory contains an unrelated path")
         count, total, unreadable = validate_rows(source)
-        write_parent_totals(db, source, root, scratch)
-        assign_directory_metadata(db, source, root)
+        if per_root:
+            roots = source.execute("SELECT st_mode FROM selected WHERE path = ?", [root]).fetchmany(2)
+            if len(roots) != 1 or roots[0][0] is None or not stat.S_ISDIR(roots[0][0]):
+                raise ValueError("inventory does not identify the scanned root directory")
+        if personal:
+            write_parent_totals(db, source, root, scratch)
+            assign_directory_metadata(db, source, root)
         if lifecycle_cutoff is not None:
-            write_lifecycle(db, source, root, lifecycle_cutoff)
+            write_lifecycle(db, source, root, lifecycle_cutoff, per_root=per_root, all_uids=not personal)
+    if not personal:
+        return count, total, unreadable
     roll_up_totals(db)
     observed = db.execute(
         "SELECT apparent_bytes, entries FROM directories WHERE path='.'"
@@ -328,19 +372,9 @@ def publish(args):
         lifecycle_metadata = {}
         lifecycle_cutoff = None
         if nightly_run_id := getattr(args, "nightly_run_id", None):
-            nightly_run_id = str(UUID(nightly_run_id))
-            unused_days, notice_days = args.unused_days, args.notice_days
-            if not 0 <= notice_days < unused_days:
-                raise ValueError("notice days must be nonnegative and shorter than unused days")
-            # Include files that could enter the notice window before the report is stale.
-            lifecycle_cutoff = stamp.astimezone(timezone.utc) - timedelta(
-                days=unused_days - notice_days - 1
+            lifecycle_metadata, lifecycle_cutoff = lifecycle_policy(
+                nightly_run_id, stamp, args.unused_days, args.notice_days,
             )
-            lifecycle_metadata = {
-                "nightly_run_id": nightly_run_id, "lifecycle_schema_version": "1",
-                "inventory_schema_version": "2", "unused_days": str(unused_days),
-                "notice_days": str(notice_days),
-            }
         root = Path(os.path.abspath(args.root))
         root.stat()
         if not root.is_dir() or root.stat().st_uid != os.getuid() or root == Path("/"):
