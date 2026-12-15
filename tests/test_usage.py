@@ -74,7 +74,9 @@ def test_nightly_report_uses_the_same_inventory_and_preserves_nanoseconds(tmp_pa
             **overrides,
         }
 
-    rows = [entry("", st_mode=stat.S_IFDIR | 0o700), entry("old"), entry("edge", st_ctime_ns=cutoff),
+    max_inode = (1 << 64) - 1
+    rows = [entry("", st_mode=stat.S_IFDIR | 0o700), entry("old", st_ino=max_inode),
+            entry("edge", st_ctime_ns=cutoff),
             entry("recent", st_ctime_ns=cutoff + 1), entry("foreign", st_uid=os.getuid() + 1),
             entry("symlink", st_mode=stat.S_IFLNK), entry(".gbi/inventory/dlm"),
             entry("projects/other"), entry("hardlink", st_nlink=2), entry("λ" * 512)]
@@ -103,6 +105,10 @@ def test_nightly_report_uses_the_same_inventory_and_preserves_nanoseconds(tmp_pa
         assert {row[1] for row in db.execute("PRAGMA index_list(lifecycle_files)")} >= {
             "lifecycle_files_last_used", "lifecycle_files_parent",
         }
+        stored_inode, = db.execute(
+            "SELECT inode FROM lifecycle_files WHERE path = ?", (str(root / "old"),)
+        ).fetchone()
+        assert stored_inode % (1 << 64) == max_inode
 
     previous = output.read_bytes()
     del rows[1]["st_uid"]

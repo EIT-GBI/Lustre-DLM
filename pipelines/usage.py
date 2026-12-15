@@ -135,7 +135,9 @@ def select_inventory(source, root, lifecycle=False):
         (path == duckdb.ConstantExpression(root))
         | duckdb.FunctionExpression("starts_with", path, duckdb.ConstantExpression(root + "/"))
     )
-    columns = ["path", "st_size", "code", *LIFECYCLE_COLUMNS] if lifecycle else ["path", "st_size", "code"]
+    columns = ["path", "st_size", "code"]
+    if lifecycle:
+        columns.extend(LIFECYCLE_COLUMNS)
     selected.project(", ".join(columns)).create_view("selected")
 
 
@@ -245,15 +247,19 @@ def utc_timestamp(nanoseconds):
 def write_lifecycle(db, source, root, cutoff):
     """Copy old regular files belonging to this UID from the same validated inventory."""
     missing = " OR ".join(f"{column} IS NULL" for column in LIFECYCLE_COLUMNS)
-    if source.execute(f"SELECT count(*) FROM selected WHERE code = 0 AND ({missing})").fetchone()[0]:
+    if source.execute(f"SELECT 1 FROM selected WHERE code = 0 AND ({missing}) LIMIT 1").fetchone():
         raise ValueError("inventory is missing lifecycle stat fields")
     since_epoch = cutoff - EPOCH
     cutoff_ns = (since_epoch.days * 86400 + since_epoch.seconds) * NANOSECONDS
     cutoff_ns += since_epoch.microseconds * 1000
     db.execute(LIFECYCLE_SCHEMA)
+    # Preserve the inode's unsigned bits in SQLite's signed INTEGER.
     cursor = source.execute(r"""
         SELECT path, regexp_replace(path, '/[^/]*$', '') AS parent, st_size, st_mode,
-               st_uid, st_gid, st_nlink, st_ino, st_atime_ns, st_mtime_ns, st_ctime_ns,
+               st_uid, st_gid, st_nlink,
+               CASE WHEN st_ino > 9223372036854775807
+                    THEN st_ino::HUGEINT - 18446744073709551616 ELSE st_ino END,
+               st_atime_ns, st_mtime_ns, st_ctime_ns,
                greatest(st_atime_ns, st_mtime_ns, st_ctime_ns) AS last_used,
                CASE WHEN st_nlink <> 1 THEN 'multiple_links'
                     WHEN octet_length(encode(path)) + 10 > 1024 THEN 'oversized_key' END
@@ -327,7 +333,9 @@ def publish(args):
             if not 0 <= notice_days < unused_days:
                 raise ValueError("notice days must be nonnegative and shorter than unused days")
             # Include files that could enter the notice window before the report is stale.
-            lifecycle_cutoff = stamp.astimezone(timezone.utc) - timedelta(days=unused_days - notice_days - 1)
+            lifecycle_cutoff = stamp.astimezone(timezone.utc) - timedelta(
+                days=unused_days - notice_days - 1
+            )
             lifecycle_metadata = {
                 "nightly_run_id": nightly_run_id, "lifecycle_schema_version": "1",
                 "inventory_schema_version": "2", "unused_days": str(unused_days),

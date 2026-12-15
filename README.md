@@ -135,6 +135,8 @@ fractional digits. The scanner includes regular files owned by the caller
 that could enter the notice window in the next 24 hours, using 90 unused
 days and a 30-day lookahead. `metadata` identifies the run, policy, inventory
 schema and lifecycle schema. A partial inventory remains a partial report.
+SQLite records the inode's 64 bits as a signed integer. Interpret it modulo
+2⁶⁴ when comparing it with an unsigned inode from the filesystem.
 The Prefect worker can also pass `--stage-records` in a Slurm job with the
 maintained records prolog. Before releasing the inventory lock, the runner
 copies the closed report and raw JSONL into its job-local input directory and
