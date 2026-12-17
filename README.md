@@ -406,15 +406,55 @@ must be updated with the same release. Mapped collection still returns its
 job-local combined completion manifest; only the personal usage pointer uses
 the stable bridge. No legacy report fields are added to the v3 pointer.
 
-**Retirement is separate.** This primitive never removes the previous completed
+**Retirement is separate.** Publication never removes the previous completed
 pair, legacy inventory, usage SQLite or researcher data. Its own temporary
 staging is removed on ordinary exit. Abrupt process death can leave staging or
 an unreferenced completed file; retry keeps the current pointer usable and can
 finish the same verified pair, but does not guess which abandoned files to
-remove. The protected integration still needs receipt-backed superseded/failed
-output cleanup under the same lock, including crash recovery. Until that
-integration is complete, this primitive does not establish latest-only local
-retention or enable nightly production.
+remove. The protected integration must supply verified history and coordinate
+readers before invoking the separate retirement helper below. Failed/staging
+output cleanup and legacy usage compatibility remain separate integration work.
+The source alone does not establish latest-only local retention or enable
+nightly production.
+
+The opt-in Python API retires one explicitly selected prior v3 pair:
+
+```python
+from pipelines.publish_inventory import retire_verified
+
+result = retire_verified(
+    root, historical_receipt_path, verified_historical_receipt_reference,
+    current_sha256=observed_latest_sha256,
+)
+```
+
+The trusted service caller must independently verify the historical Object
+Storage receipt and both referenced objects before providing its exact
+`{"key", "bytes", "sha256"}` reference. A digest calculated from an arbitrary
+local receipt does not establish that trust. The helper has no credentials or
+network access. The existing publication CLI and writers never invoke it.
+
+It requires the lowercase hexadecimal SHA-256 of the observed current
+`latest.json`, the actual owner UID, a valid current v3 manifest and an existing
+private current pair. It derives the prior pair's exact dated paths from the
+verified receipt's snapshot and run, never from supplied local artifact paths.
+The prior run must differ and its timestamp must be strictly older; equal-time
+snapshots are refused because their order is ambiguous. Missing, malformed,
+foreign or stale current pointers fail before any removal.
+
+Under the same nonblocking exclusive `.collection.lock`, both surviving prior
+files must pass their own receipt size/checksum checks before either is removed.
+JSONL rows must also match the UID and count. Canonical paths, private ownership,
+single-link regular files, the current pointer and file identities are checked
+again before unlink. A partial failure leaves the remaining file for a verified
+retry, and completed unlinks are followed by directory fsync. The result is
+`{"removed": [absolute_paths], "absent": [absolute_paths]}`. Exact repeats may
+report both paths absent without touching another file.
+
+The caller owns active-reader coordination. The helper honours shared locks on
+`.collection.lock`, but does not make existing readers acquire them. It does
+not enumerate directories, clean unknown/staging files, migrate legacy
+inventories, alter CLI plans or update the current manifest or usage report.
 
 Run the local publication and compatibility tests with scratch outside the
 checkout:
