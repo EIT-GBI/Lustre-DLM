@@ -35,7 +35,8 @@ class RunUsage(unittest.TestCase):
 
     @patch("pipelines.run_usage.revision", return_value="abc123")
     @patch("pipelines.run_usage.subprocess.run")
-    def test_success_runs_scan_then_publisher_and_writes_manifest(self, run, _revision):
+    def test_opt_in_success_converts_scan_then_publishes_report_and_manifest(self, run, _revision):
+        self.args.parquet = True
         def command(argv, **_kwargs):
             if Path(argv[0]).name == "stat_srun":
                 output = Path(next(value.removeprefix("--outfile=") for value in argv
@@ -60,6 +61,11 @@ class RunUsage(unittest.TestCase):
         self.assertEqual(payload["revision"], "abc123")
         self.assertEqual(Path(payload["report"]), self.output.resolve())
         self.assertTrue(Path(payload["inventory"]).is_file())
+        self.assertTrue(Path(payload["parquet"]).is_file())
+        self.assertEqual(payload["entries"], 1)
+        converted = json.loads(Path(payload["inventory"]).read_text())
+        self.assertIsNone(converted["last_used"])
+        self.assertEqual(converted["source_root"], str(self.root.resolve()))
         self.assertEqual(run.call_count, 2)
         self.assertIn("--threads=4", run.call_args_list[0].args[0])
         self.assertNotIn("--fss-carry-forward", run.call_args_list[1].args[0])
@@ -69,6 +75,30 @@ class RunUsage(unittest.TestCase):
         self.assertFalse(older.exists())
         self.assertEqual([path.name for path in self.inventory.glob("lustre-*.jsonl")],
                          [Path(payload["inventory"]).name])
+
+    @patch("pipelines.run_usage.write_pair")
+    @patch("pipelines.run_usage.revision", return_value="abc123")
+    @patch("pipelines.run_usage.subprocess.run")
+    def test_default_keeps_original_raw_inventory_and_manifest(self, run, _revision, convert):
+        raw = '{"path":"original","st_size":1,"code":0}\n'
+
+        def command(argv, **_kwargs):
+            if Path(argv[0]).name == "stat_srun":
+                path = next(value.removeprefix("--outfile=") for value in argv
+                            if value.startswith("--outfile="))
+                Path(path).write_text(raw)
+            else:
+                with sqlite3.connect(self.output) as db:
+                    db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+            return SimpleNamespace(returncode=0, stdout="")
+
+        run.side_effect = command
+        payload = json.loads(run_usage.run(self.args).read_text())
+        convert.assert_not_called()
+        self.assertEqual(Path(payload["inventory"]).read_text(), raw)
+        self.assertNotIn("parquet", payload)
+        self.assertNotIn("entries", payload)
+        self.assertFalse(list(self.inventory.glob("*.parquet")))
 
     @patch("pipelines.run_usage.subprocess.run",
            side_effect=subprocess.CalledProcessError(1, ["scan"]))
@@ -101,6 +131,12 @@ class RunUsage(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "caller-owned and private"):
             run_usage.run(self.args)
 
+    def test_parquet_opt_in_does_not_silently_ignore_mapped_roots(self):
+        self.args.parquet = True
+        self.args.additional_root = ["/mnt/lustre/projects/example"]
+        with self.assertRaisesRegex(ValueError, "not yet supported"):
+            run_usage.run(self.args)
+
     def test_nonblocking_lock_rejects_overlap(self):
         self.inventory.mkdir(mode=0o700)
         lock = (self.inventory / ".collection.lock").open("a+")
@@ -111,6 +147,46 @@ class RunUsage(unittest.TestCase):
                 run_usage.run(self.args)
         finally:
             lock.close()
+
+    @patch("pipelines.run_usage.subprocess.run")
+    def test_report_failure_removes_new_pair_and_keeps_previous_pair(self, run):
+        self.args.parquet = True
+        self.inventory.mkdir(mode=0o700)
+        previous = self.inventory / "lustre-20260923T000000Z-00000000.jsonl"
+        previous.write_text("previous JSONL\n")
+        previous.with_suffix(".parquet").write_bytes(b"previous Parquet")
+        manifest = self.inventory / "latest.json"
+        manifest.write_text(json.dumps({"inventory": str(previous)}))
+        original_manifest = manifest.read_bytes()
+        self.output.write_bytes(b"previous SQLite")
+
+        def command(argv, **_kwargs):
+            if Path(argv[0]).name == "stat_srun":
+                output = Path(next(value.removeprefix("--outfile=") for value in argv
+                                   if value.startswith("--outfile=")))
+                output.write_text('{"path":"x","st_size":1,"code":0}\n')
+                return SimpleNamespace(returncode=0, stdout="")
+            raise subprocess.CalledProcessError(1, argv)
+
+        run.side_effect = command
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_usage.run(self.args)
+        self.assertEqual(manifest.read_bytes(), original_manifest)
+        self.assertEqual(self.output.read_bytes(), b"previous SQLite")
+        self.assertEqual(list(self.inventory.glob("lustre-*.jsonl")), [previous])
+        self.assertEqual(list(self.inventory.glob("*.parquet")), [previous.with_suffix(".parquet")])
+        self.assertFalse(list(self.inventory.glob(".lustre-*.jsonl")))
+
+    def test_pruning_waits_for_verified_history_before_removing_paired_outputs(self):
+        self.inventory.mkdir(mode=0o700)
+        previous = self.inventory / "lustre-20260923T000000Z-00000000.jsonl"
+        previous.write_text("previous JSONL\n")
+        previous.with_suffix(".parquet").write_bytes(b"previous Parquet")
+        keep = self.inventory / "lustre-20260930T000000Z-00000001.jsonl"
+        keep.write_text("latest JSONL\n")
+        run_usage.prune_inventories(self.inventory, keep)
+        self.assertTrue(previous.is_file())
+        self.assertTrue(previous.with_suffix(".parquet").is_file())
 
     def test_records_marker_describes_only_closed_job_local_files(self):
         spool = self.base / "input"

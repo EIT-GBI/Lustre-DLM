@@ -19,6 +19,11 @@ import sys
 import tempfile
 import uuid
 
+if __package__:
+    from .inventory import write_pair
+else:
+    from inventory import write_pair
+
 RECORDS_ROOT = Path("/var/tmp/prefect-records")
 MAX_RECORD_BYTES = 50 * 1024**3
 
@@ -43,9 +48,10 @@ def report_counts(report: Path) -> dict[str, str]:
 
 
 def prune_inventories(inventory_dir: Path, keep: Path) -> None:
-    """Keep only the inventory behind the current report; each can be many GB."""
+    """Prune legacy JSONL; paired snapshots await verified history publication."""
     for path in inventory_dir.glob("lustre-*.jsonl"):
-        if path != keep and path.is_file() and not path.is_symlink():
+        if (path != keep and path.is_file() and not path.is_symlink()
+                and not path.with_suffix(".parquet").exists()):
             path.unlink()
 
 
@@ -119,6 +125,8 @@ def stage_records(directory: Path, job_id: int, run_id: str, report: Path, inven
 def run(args) -> Path:
     """Scan under the owner's lock, publish the report, then advance latest.json."""
     if getattr(args, "additional_root", None):
+        if getattr(args, "parquet", False):
+            raise ValueError("--parquet is not yet supported with --additional-root")
         if __package__:
             from .owner_roots import collect
         else:
@@ -137,6 +145,7 @@ def run(args) -> Path:
     snapshot_at = stamp.isoformat().replace("+00:00", "Z")
     basename = stamp.strftime("lustre-%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
     completed = inventory_dir / f"{basename}.jsonl"
+    parquet = completed.with_suffix(".parquet")
     manifest = inventory_dir / "latest.json"
     lock_path = inventory_dir / ".collection.lock"
     stat_command = Path(args.stat_command or project / "stat_srun").resolve()
@@ -163,13 +172,18 @@ def run(args) -> Path:
         )
         os.close(fd)
         pending = Path(pending_name)
+        pair_ready = published = False
         try:
             subprocess.run([
                 str(stat_command), f"--prefix={owner_root}", f"--outfile={pending}",
                 f"--threads={args.threads}", f"--process={args.processes}",
                 f"--nodes={args.nodes}",
             ], check=True)
-            os.replace(pending, completed)
+            if getattr(args, "parquet", False):
+                entries = write_pair(pending, completed, parquet, str(owner_root))
+                pair_ready = True
+            else:
+                os.replace(pending, completed)
             subprocess.run([
                 sys.executable, str(publisher), "--input", str(completed),
                 "--root", str(owner_root), "--output", str(output),
@@ -187,6 +201,8 @@ def run(args) -> Path:
                 "report_bytes": output.stat().st_size,
                 **{f"report_{key}": value for key, value in report_counts(output).items()},
             }
+            if pair_ready:
+                payload.update(parquet=str(parquet), entries=entries)
             if records_job_id is not None:
                 payload["records_stage_status"] = "incomplete"
                 if payload.get("report_status") == "complete":
@@ -199,10 +215,14 @@ def run(args) -> Path:
                     else:
                         payload["records_stage_status"] = "staged"
             write_manifest(manifest, payload)
+            published = True
             prune_inventories(inventory_dir, completed)
             return manifest
         finally:
             pending.unlink(missing_ok=True)
+            if pair_ready and not published:
+                completed.unlink(missing_ok=True)
+                parquet.unlink(missing_ok=True)
 
 
 def _terminate(signum, _frame):
@@ -220,6 +240,8 @@ def main() -> int:
     parser.add_argument("--inventory-dir", required=True, help="private completed inventories and manifest")
     parser.add_argument("--legacy-inventory-dir", help="optional personal-only inventory publication for mapped runs")
     parser.add_argument("--output", required=True, help="owner-scoped SQLite usage report")
+    parser.add_argument("--parquet", action="store_true",
+                        help="opt in to matching JSONL/Parquet output; requires coordinated history cleanup")
     parser.add_argument("--nightly-run-id", help="add lifecycle rows for this Prefect run UUID")
     parser.add_argument("--stage-records", action="store_true", help="stage a complete report for the Slurm epilog")
     parser.add_argument("--fss-usage", help="owner-scoped OCI FSS usage JSON")
