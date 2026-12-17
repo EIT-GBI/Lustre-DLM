@@ -124,6 +124,12 @@ def stage_records(directory: Path, job_id: int, run_id: str, report: Path, inven
 
 def run(args) -> Path:
     """Scan under the owner's lock, publish the report, then advance latest.json."""
+    if getattr(args, "root_captures", None):
+        if __package__:
+            from .uid_inventory import collect
+        else:
+            from uid_inventory import collect
+        return collect(args)
     if getattr(args, "additional_root", None):
         if getattr(args, "parquet", False):
             raise ValueError("--parquet is not yet supported with --additional-root")
@@ -234,12 +240,13 @@ def _terminate(signum, _frame):
 def main() -> int:
     signal.signal(signal.SIGTERM, _terminate)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", required=True, help="owner's canonical Lustre root")
+    parser.add_argument("--root", help="owner's canonical Lustre root")
+    parser.add_argument("--root-captures", help="private pinned root-capture plan; partition without scanning")
     parser.add_argument("--additional-root", action="append", default=[],
                         help="mapped canonical project/shared root; repeat for each root")
     parser.add_argument("--inventory-dir", required=True, help="private completed inventories and manifest")
     parser.add_argument("--legacy-inventory-dir", help="optional personal-only inventory publication for mapped runs")
-    parser.add_argument("--output", required=True, help="owner-scoped SQLite usage report")
+    parser.add_argument("--output", help="owner-scoped SQLite usage report")
     parser.add_argument("--parquet", action="store_true",
                         help="opt in to matching JSONL/Parquet output; requires coordinated history cleanup")
     parser.add_argument("--nightly-run-id", help="add lifecycle rows for this Prefect run UUID")
@@ -253,6 +260,8 @@ def main() -> int:
     parser.add_argument("--stat-command", help=argparse.SUPPRESS)
     parser.add_argument("--publisher", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if not args.root_captures and (not args.root or not args.output):
+        parser.error("--root and --output are required without --root-captures")
     if args.fss_usage and args.fss_carry_forward:
         parser.error("pass either --fss-usage or --fss-carry-forward")
     if min(args.threads, args.processes, args.nodes) < 1:
