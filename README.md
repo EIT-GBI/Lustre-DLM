@@ -216,9 +216,8 @@ including duplicates, before copying the closed Parquet to a private 0600
 destination. A later report-publication failure removes both new files and
 retains the previous pair, manifest and report.
 
-This is the format-conversion slice. Whole-root collection and per-UID
-partitioning remain separate: a per-root file can contain mixed UIDs and is
-not labelled as a completed per-UID schema-3 manifest. The existing Slurm
+This single-root mode only converts formats: a per-root file can contain mixed
+UIDs and is not labelled as a completed per-UID schema-3 manifest. The existing Slurm
 completion marker still stages JSONL and SQLite; the coordinated v3 sealing
 path must add the Parquet and complete-root provenance. Earlier completed
 pairs are retained until their Object Storage history is verified; the
@@ -233,6 +232,99 @@ extra (test caches and temporary output stay outside the checkout):
 UV_CACHE_DIR="${TMPDIR:-/tmp}/lustre-dlm-test-cache" PYTHONDONTWRITEBYTECODE=1 \
     uv run --no-project --python 3.14 --with pytest --with duckdb python -m pytest \
     -p no:cacheprovider -o addopts= tests/test_inventory.py tests/test_run_usage.py tests/test_usage.py
+```
+
+### Actual-UID partitions from completed root captures
+
+The separate, explicit no-scan mode connects captured roots to the same
+converter. It requires both `--root-captures` and `--parquet`; ordinary usage
+calls keep their existing behavior. The input is a private service-owned plan
+and already verified, private local copies of source metadata. This command
+does not read the described Lustre paths, change credentials, run a scanner,
+publish SQLite, install user files or acknowledge/delete any source capture.
+
+```sh
+python pipelines/run_usage.py --root-captures /private/job/captures.json \
+    --parquet --inventory-dir /private/job/partitioned
+```
+
+The output directory must not exist; its parent must already be canonical,
+caller-owned and private (0700). Source files must be canonical private regular
+files owned by the caller, without symlinks or additional hard links. The API
+for the protected producer adapter is
+`pipelines.uid_inventory.write_uid_pairs(plan, directory)`.
+
+The input JSON object has this private contract:
+
+| Field | Meaning |
+|---|---|
+| `schema_version`, `record_type` | `1`, `"lustre-root-captures"`; distinct from published inventory schema 3. |
+| `nightly_run_id`, `job_id`, `execution_uid` | Canonical run UUID, positive partition job ID and current calling UID. These are provenance, not proof of authorization. |
+| `expected_roots` | Every canonical absolute root; duplicate or nested roots are rejected. |
+| `recipients` | Objects with numeric `uid`, `owner` and `root` (publication root in the expected plan). No automatic UID/name lookup or directory-owner attribution. |
+| `roots` | Exactly one object for every expected root, with the fields below. |
+
+Each root has `root`, `status`, `snapshot_at`, `scan_run_id`, `job_id`,
+`execution_uid`, `root_identity` and `inventory`. A captured root is `complete`
+or `partial`, with a timezone-bearing snapshot, canonical scan UUID and job/
+execution identity. `root_identity` is the captured filesystem
+`{"device": <st_dev>, "inode": <st_ino>}`; repeated identities are rejected,
+including aliases at different root paths. `inventory` is
+`{"path": <absolute local JSONL>, "bytes": <length>, "sha256": <base64 SHA256>}`.
+An unattempted `unavailable` root has all six provenance/capture fields null.
+The protected capture writer must derive these values from the verified scan;
+a user-supplied plan cannot establish complete coverage or cross-owner access.
+
+Partitioning streams each raw capture once, checks its pinned bytes and hash
+and verifies that the file did not change. It preserves a byte-identical copy
+under private `captures/`. Known recipient UIDs receive only rows with their
+exact integer `st_uid`, valid in-root paths and matching `source_root`; the
+directory UID/GID never decides attribution. Duplicates and known-UID error
+rows remain in their owner's pair. Missing/invalid UIDs, malformed JSON,
+ambiguous paths and conflicting source roots stay in service-only raw evidence
+and downgrade that root to `partial`. Root/service/unknown UIDs outside the
+explicit recipient catalogue remain in raw evidence without making otherwise
+complete roots partial. Any scanner error does make its root partial. Other
+complete roots remain usable. No age/type/size policy filters are applied.
+
+At most 16 partition files stay open. Partitions use node-local temporary
+scratch and each UID converts sequentially under the existing DuckDB memory
+cap. Every recipient gets one pair, including typed empty pairs. Source JSONL
+bytes remain intact; enriched per-UID JSONL and Parquet retain equal logical
+rows and exact metadata through the existing converter's parity check.
+
+The returned `complete.json` has `schema_version: 1`,
+`record_type: "lustre-uid-inventory"`, `inventory_schema_version: 3`, the run/job/
+execution identity, expected roots, effective coverage and per-recipient
+checksummed pair descriptors. Every captured root retains its declared and
+effective status, scan provenance, root identity, original capture reference,
+preserved raw reference and record/error counts. Its stable `capture_id` is
+SHA256 hex of the original root descriptor with only `bytes` and base64
+`sha256` in `inventory` (local source pathname excluded). Hash the declared
+status, before any downgrade, as sorted-key compact ASCII JSON plus one newline,
+using the same encoding as `pipelines.inventory._encode`. The completion marker
+appears only after all pairs pass; failures remove this attempt's output and
+scratch, leaving all inputs and previous snapshots untouched. An existing
+output directory is never reused or removed.
+
+This is a **private producer manifest, not the protected seal or `latest.json`**.
+The platform adapter still must establish the job/run/execution and recipient
+authorization independently, verify the pinned captures and result bytes,
+enforce scan freshness, project root coverage into the published v3 manifest,
+and perform verified Object Storage history publication before local retention
+cleanup. Raw service evidence must not be exposed through a user's pair route.
+The producer's `coverage_status` describes scan completeness, not freshness.
+Whole-root capture orchestration and crash/restart reconciliation of abandoned
+batch directories belong to that maintained adapter; this opt-in path does not
+enable nightly production automatically.
+
+Run its focused checks alongside the existing compatibility tests:
+
+```sh
+UV_CACHE_DIR="${TMPDIR:-/tmp}/lustre-dlm-test-cache" PYTHONDONTWRITEBYTECODE=1 \
+    uv run --no-project --python 3.14 --with pytest --with duckdb python -m pytest \
+    -p no:cacheprovider -o addopts= tests/test_uid_inventory.py tests/test_inventory.py \
+    tests/test_run_usage.py tests/test_usage.py tests/test_owner_roots.py
 ```
 
 ### Explicit mapped project and shared roots
