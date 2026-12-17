@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 from contextlib import contextmanager, nullcontext
@@ -162,6 +163,68 @@ def _verify(source_path, description, uid, entries=None, output=None):
             os.fsync(target.fileno())
 
 
+def _legacy(previous, root, directory):
+    """Recognize the ordinary run_usage pointer, which predates a UID field.
+
+    Its exact bytes are already pinned under the collection lock. The root,
+    pointer, directory and adjacent inventory must all belong to this caller;
+    legacy rows themselves are retained, never promoted into the new pair.
+    """
+    required = {
+        "status", "snapshot_at", "published_at", "root", "inventory", "report",
+        "revision", "report_bytes", "report_status", "report_entries",
+        "report_apparent_bytes", "report_unreadable_directories", "report_snapshot_at",
+    }
+    optional = {
+        "report_fss_observed_at", "report_nightly_run_id", "report_lifecycle_schema_version",
+        "report_inventory_schema_version", "records_stage_status", "parquet", "entries",
+    }
+    if (not required <= previous.keys() or previous.keys() - required - optional
+            or previous["root"] != str(root) or previous["status"] != "complete"
+            or previous["report_status"] not in {"complete", "partial"}
+            or not isinstance(previous["revision"], str)
+            or not re.fullmatch(r"[0-9a-f]{40}", previous["revision"])
+            or type(previous["report_bytes"]) is not int or previous["report_bytes"] <= 0):
+        raise ValueError("existing legacy or foreign manifest must remain unchanged")
+    snapshot = _stamp(previous["snapshot_at"])
+    if (_stamp(previous["report_snapshot_at"]) != snapshot
+            or _stamp(previous["published_at"]) < snapshot):
+        raise ValueError("legacy report timestamps differ from its snapshot")
+    if "report_fss_observed_at" in previous:
+        _stamp(previous["report_fss_observed_at"])
+    for key in ("report_entries", "report_apparent_bytes", "report_unreadable_directories"):
+        if not isinstance(previous[key], str) or not re.fullmatch(r"0|[1-9][0-9]*", previous[key]):
+            raise ValueError("legacy report counts must be nonnegative integers")
+    if (previous["report_status"] == "complete") != (previous["report_unreadable_directories"] == "0"):
+        raise ValueError("legacy report status differs from its unreadable directories")
+    if "report_nightly_run_id" in previous:
+        uid_inventory._uuid(previous["report_nightly_run_id"])
+        if (previous.get("report_lifecycle_schema_version") != "1"
+                or previous.get("report_inventory_schema_version") != "2"):
+            raise ValueError("legacy lifecycle versions differ from the normal writer")
+    elif {"report_lifecycle_schema_version", "report_inventory_schema_version"} & previous.keys():
+        raise ValueError("legacy lifecycle versions lack their run identity")
+    if "records_stage_status" in previous and (
+        "report_nightly_run_id" not in previous
+        or previous["records_stage_status"] not in {"incomplete", "failed", "staged"}
+    ):
+        raise ValueError("legacy records staging status is invalid")
+    uid_inventory._path(previous["report"])
+    source = Path(uid_inventory._path(previous["inventory"]))
+    prefix = snapshot.strftime("lustre-%Y%m%dT%H%M%SZ-")
+    if source.parent != directory or not re.fullmatch(prefix + r"[0-9a-f]{8}\.jsonl", source.name):
+        raise ValueError("legacy inventory is outside its dated owner-local scope")
+    with _file(source) as opened:
+        if os.fstat(opened.fileno()).st_size <= 0:
+            raise ValueError("legacy inventory is empty")
+    if {"parquet", "entries"} & previous.keys():
+        if previous.get("parquet") != str(source.with_suffix(".parquet")):
+            raise ValueError("legacy Parquet is not paired with its inventory")
+        uid_inventory._number(previous.get("entries"))
+        with _file(source.with_suffix(".parquet")):
+            pass
+
+
 def publish_latest(
             root, receipt_path, receipt_reference, jsonl, parquet,
             *, previous_sha256=None
@@ -222,11 +285,14 @@ def publish_latest(
                 raise ValueError("latest inventory changed since the caller observed it")
             if before is not None:
                 previous = inventory._read(before)
-                if (previous.get("schema_version") != 3 or previous.get("uid") != manifest["uid"]
-                        or previous.get("root") != str(root)):
-                    raise ValueError("existing legacy or foreign manifest must remain unchanged")
-                if (previous["nightly_run_id"] == manifest["nightly_run_id"]
-                        or _stamp(previous["snapshot_at"]) > _stamp(manifest["snapshot_at"])):
+                if previous.get("schema_version") == 3:
+                    if previous.get("uid") != manifest["uid"] or previous.get("root") != str(root):
+                        raise ValueError("existing legacy or foreign manifest must remain unchanged")
+                    if previous["nightly_run_id"] == manifest["nightly_run_id"]:
+                        raise ValueError("inventory publication would rebind or roll back a snapshot")
+                else:
+                    _legacy(previous, root, directory)
+                if _stamp(previous["snapshot_at"]) > _stamp(manifest["snapshot_at"]):
                     raise ValueError("inventory publication would rebind or roll back a snapshot")
         with tempfile.TemporaryDirectory(prefix=".publish-", dir=directory) as temporary:
             staged = {}

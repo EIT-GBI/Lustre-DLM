@@ -360,7 +360,14 @@ current pointer. The Python entrypoint is
 previous_sha256=...)`. All file inputs must be canonical, caller-owned, private
 regular files without symlinks or additional hard links. The recipient must
 match both the real and effective calling UID; this API cannot publish another
-user's pair. Existing legacy or foreign manifests are refused without changes.
+user's pair. A normal legacy `run_usage` pointer can make the same one-way
+transition under that exact digest and collection lock. Its genuine field set,
+40-character revision, matching root/report timestamps and nondecreasing
+snapshot are required. That older format has no UID field: the caller-owned
+root, private pointer/directory and private single-link dated JSONL in that
+directory provide the ownership binding. An optional legacy Parquet file must
+have the same stem. The old files remain untouched; their rows are never
+promoted into the new pair. Malformed, foreign or newer pointers are refused.
 
 Under the existing `.collection.lock`, the publisher verifies each file's
 checksum and size while copying it once into private staging. In the same
@@ -386,9 +393,9 @@ staging is removed on ordinary exit. Abrupt process death can leave staging or
 an unreferenced completed file; retry keeps the current pointer usable and can
 finish the same verified pair, but does not guess which abandoned files to
 remove. The protected integration still needs receipt-backed superseded/failed
-output cleanup under the same lock, including crash recovery and migration of
-an existing legacy pointer. Until that integration is complete, this primitive
-does not establish latest-only local retention or enable nightly production.
+output cleanup under the same lock, including crash recovery. Until that
+integration is complete, this primitive does not establish latest-only local
+retention or enable nightly production.
 
 Run the local publication and compatibility tests with scratch outside the
 checkout:

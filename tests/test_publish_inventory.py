@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -85,6 +86,40 @@ def publish(value, previous=None):
 
 def pointer_sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def legacy_pointer(value, monkeypatch, *, partial=False, parquet=False):
+    """Use the actual runner and SQLite publisher; only the stat stream is fake."""
+    row = inventory._read(value.jsonl.read_bytes().splitlines()[0])
+    rows = [{**row, "path": str(value.root), "name": value.root.name,
+             "st_mode": 0o40700, "st_size": 0}, row]
+    if partial:
+        rows.append({**row, "path": str(value.root / "unreadable"), "name": "unreadable",
+                     "st_mode": 0o40700, "code": 13})
+    original = subprocess.run
+
+    def command(argv, **kwargs):
+        if Path(argv[0]).name == "synthetic-stat":
+            output = next(arg.removeprefix("--outfile=") for arg in argv if arg.startswith("--outfile="))
+            Path(output).write_bytes(b"".join(inventory._encode(row) for row in rows))
+            return SimpleNamespace(returncode=0)
+        return original(argv, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(publication.run_usage.subprocess, "run", command)
+        patch.setenv("LUSTRE_DLM_REVISION", "a" * 40)
+        latest = publication.run_usage.run(SimpleNamespace(
+            root=str(value.root), inventory_dir=str(value.root / ".gbi" / "inventory"),
+            output=str(value.root / ".gbi" / "usage.sqlite3"), fss_usage=None,
+            stat_command=str(value.root / "synthetic-stat"), publisher=None,
+            threads=1, processes=1, nodes=1, parquet=parquet,
+            nightly_run_id=str(uuid4()) if parquet else None,
+        ))
+    previous = json.loads(latest.read_bytes())
+    value.receipt["snapshot_at"] = previous["snapshot_at"]
+    value.receipt["roots"][0]["snapshot_at"] = previous["snapshot_at"]
+    save_receipt(value)
+    return latest, previous
 
 
 def test_pair_and_manifest_match_the_current_login_reader_contract(tmp_path):
@@ -352,6 +387,92 @@ def test_legacy_pointer_and_older_snapshot_remain_unchanged(tmp_path):
     with pytest.raises(ValueError, match="legacy or foreign"):
         publish(older, pointer_sha(latest))
     assert latest.read_bytes() == legacy
+
+
+@pytest.mark.parametrize("partial,parquet", [(False, False), (True, False), (False, True)])
+def test_real_legacy_writer_transitions_under_exact_digest_without_losing_old_files(
+            tmp_path, monkeypatch, partial, parquet
+        ):
+    value = prepared(tmp_path)
+    latest, previous = legacy_pointer(value, monkeypatch, partial=partial, parquet=parquet)
+    assert "schema_version" not in previous and "uid" not in previous
+    assert previous["report_status"] == ("partial" if partial else "complete")
+    kept = {Path(previous[key]): Path(previous[key]).read_bytes()
+            for key in ("inventory", "report", *(["parquet"] if parquet else []))}
+    before = latest.read_bytes()
+    with pytest.raises(ValueError, match="changed since"):
+        publish(value)
+    assert latest.read_bytes() == before
+    with (latest.parent / ".collection.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            publish(value, pointer_sha(latest))
+    publish(value, pointer_sha(latest))
+    current = json.loads(latest.read_bytes())
+    assert current["schema_version"] == 3 and current["uid"] == os.getuid()
+    assert current["receipt"] == value.reference
+    assert Path(current["inventory"]).read_bytes() == value.jsonl.read_bytes()
+    assert Path(current["parquet"]).read_bytes() == value.parquet.read_bytes()
+    assert all(path.read_bytes() == raw for path, raw in kept.items())
+    assert publish(value, hashlib.sha256(before).hexdigest()) == latest
+
+
+@pytest.mark.parametrize("change", [
+    "revision", "schema", "uid", "root", "report_status", "report_snapshot", "lifecycle_version",
+    "count", "dated_name", "outside", "missing", "symlink", "hardlink", "shared", "newer",
+])
+def test_malformed_foreign_or_newer_legacy_pointer_remains_untouched(tmp_path, monkeypatch, change):
+    value = prepared(tmp_path)
+    latest, previous = legacy_pointer(value, monkeypatch)
+    source = Path(previous["inventory"])
+    original = source.read_bytes()
+    if change == "revision":
+        previous["revision"] = "unknown"
+    elif change == "schema":
+        previous["schema_version"] = 4
+    elif change == "uid":
+        previous["uid"] = os.getuid() + 1
+    elif change == "root":
+        previous["root"] = str(value.root.parent / "bob")
+    elif change == "report_status":
+        previous["report_status"] = "partial"
+    elif change == "report_snapshot":
+        previous["report_snapshot_at"] = "2026-01-01T00:00:00Z"
+    elif change == "lifecycle_version":
+        previous.update(report_nightly_run_id=str(uuid4()), report_lifecycle_schema_version="1",
+                        report_inventory_schema_version="3")
+    elif change == "count":
+        previous["report_entries"] = -1
+    elif change == "dated_name":
+        previous["inventory"] = str(source.with_name("lustre-unrelated.jsonl"))
+    elif change == "outside":
+        previous["inventory"] = str(value.jsonl.with_name(source.name))
+        Path(previous["inventory"]).write_bytes(original)
+        Path(previous["inventory"]).chmod(0o600)
+    elif change == "missing":
+        source.unlink()
+    elif change == "symlink":
+        source.unlink()
+        source.symlink_to(value.jsonl)
+    elif change == "hardlink":
+        os.link(source, source.with_suffix(".alias"))
+    elif change == "shared":
+        source.chmod(0o644)
+    else:
+        value.receipt["snapshot_at"] = (
+            publication._stamp(previous["snapshot_at"]) - timedelta(seconds=1)
+        ).isoformat()
+        value.receipt["roots"][0]["snapshot_at"] = value.receipt["snapshot_at"]
+        save_receipt(value)
+    publication.run_usage.write_manifest(latest, previous)
+    before = latest.read_bytes()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        publish(value, pointer_sha(latest))
+    assert latest.read_bytes() == before
+    assert not list(latest.parent.glob(".publish-*"))
+    assert not list(latest.parent.glob("*.parquet"))
+    if change not in {"missing", "symlink"}:
+        assert source.read_bytes() == original
 
 
 def test_maintained_entrypoint_uses_the_same_publication_path(tmp_path):
