@@ -105,11 +105,12 @@ class RunUsage(unittest.TestCase):
     def test_scan_failure_retains_previous_outputs_and_removes_pending(self, _run):
         self.inventory.mkdir(mode=0o700)
         previous_manifest = self.inventory / "latest.json"
-        previous_manifest.write_text("old\n")
+        run_usage.write_manifest(previous_manifest, {"status": "complete"})
+        before = previous_manifest.read_bytes()
         self.output.write_bytes(b"old sqlite")
         with self.assertRaises(subprocess.CalledProcessError):
             run_usage.run(self.args)
-        self.assertEqual(previous_manifest.read_text(), "old\n")
+        self.assertEqual(previous_manifest.read_bytes(), before)
         self.assertEqual(self.output.read_bytes(), b"old sqlite")
         self.assertFalse(list(self.inventory.glob(".*.jsonl")))
 
@@ -156,7 +157,7 @@ class RunUsage(unittest.TestCase):
         previous.write_text("previous JSONL\n")
         previous.with_suffix(".parquet").write_bytes(b"previous Parquet")
         manifest = self.inventory / "latest.json"
-        manifest.write_text(json.dumps({"inventory": str(previous)}))
+        run_usage.write_manifest(manifest, {"inventory": str(previous)})
         original_manifest = manifest.read_bytes()
         self.output.write_bytes(b"previous SQLite")
 

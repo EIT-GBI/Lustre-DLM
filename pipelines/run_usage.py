@@ -82,6 +82,15 @@ def write_manifest(manifest: Path, payload: dict) -> None:
         raise
 
 
+def legacy_manifest(root: Path, inventory_dir: Path) -> Path:
+    """Keep the v3 inventory pointer while returning a separate usage result."""
+    if __package__:
+        from .publish_inventory import legacy_result_path
+    else:
+        from publish_inventory import legacy_result_path
+    return legacy_result_path(root, inventory_dir)
+
+
 def stage_records(directory: Path, job_id: int, run_id: str, report: Path, inventory: Path) -> None:
     """Close and checksum both files before leaving the job-local completion marker."""
     uid = os.getuid()
@@ -169,6 +178,7 @@ def run(args) -> Path:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError("another usage collection is already active") from error
+        manifest = legacy_manifest(owner_root, inventory_dir)
         # With the lock held, hidden inventories can only belong to interrupted runs.
         for stale in inventory_dir.glob(".lustre-*.jsonl"):
             if stale.is_file() and not stale.is_symlink():
@@ -198,7 +208,7 @@ def run(args) -> Path:
                   if args.fss_usage else []),
                 *(["--fss-carry-forward"] if getattr(args, "fss_carry_forward", False) else []),
                 *(["--nightly-run-id", nightly_run_id] if nightly_run_id else []),
-            ], check=True)
+            ], check=True, stdout=sys.stderr)
             payload = {
                 "status": "complete", "snapshot_at": snapshot_at,
                 "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

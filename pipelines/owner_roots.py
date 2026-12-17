@@ -67,6 +67,7 @@ def publish_legacy(source, inventory_dir, destination, root, snapshot, basename,
     run_usage.private_directory(inventory_dir)
     with (inventory_dir / ".collection.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        manifest = run_usage.legacy_manifest(root, inventory_dir)
         completed = inventory_dir / f"{basename}.jsonl"
         fd = os.open(completed, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -86,7 +87,7 @@ def publish_legacy(source, inventory_dir, destination, root, snapshot, basename,
         except BaseException:
             completed.unlink(missing_ok=True)
             raise
-        run_usage.write_manifest(inventory_dir / "latest.json", {
+        run_usage.write_manifest(manifest, {
             "status": "complete", "snapshot_at": snapshot,
             "published_at": datetime.now(UTC).isoformat(), "root": str(root),
             "inventory": str(completed), "report": str(destination), "revision": revision,
