@@ -311,7 +311,10 @@ def write_lifecycle(db, source, root, cutoff, *, per_root=False, all_uids=False)
         index_lifecycle(db)
 
 
-def aggregate(db, files, root, scratch, lifecycle_cutoff=None, *, per_root=False, personal=True):
+def aggregate(
+            db, files, root, scratch, lifecycle_cutoff=None,
+            *, per_root=False, personal=True, strict_root=False,
+        ):
     """Build subtree totals in SQLite and reconcile the root with the inventory."""
     try:
         import duckdb
@@ -323,7 +326,8 @@ def aggregate(db, files, root, scratch, lifecycle_cutoff=None, *, per_root=False
     }) as source:
         names = [str(path) for path in files]
         schema = {"path": "VARCHAR", "st_size": "BIGINT", "code": "BIGINT"}
-        if lifecycle_cutoff is not None:
+        stat_fields = lifecycle_cutoff is not None or strict_root
+        if stat_fields:
             schema.update(LIFECYCLE_COLUMNS)
         if files[0].suffix.lower() == ".jsonl":
             source.read_json(names, format="newline_delimited", columns=schema).create_view("inventory")
@@ -332,14 +336,14 @@ def aggregate(db, files, root, scratch, lifecycle_cutoff=None, *, per_root=False
         columns = {row[0] for row in source.execute("DESCRIBE inventory").fetchall()}
         if missing := schema.keys() - columns:
             raise ValueError(f"inventory is missing columns: {', '.join(sorted(missing))}")
-        select_inventory(source, root, lifecycle_cutoff is not None)
-        if per_root and source.execute(
+        select_inventory(source, root, stat_fields)
+        if (per_root or strict_root) and source.execute(
             "SELECT 1 FROM inventory WHERE path IS NULL OR NOT "
             "(path = ? OR starts_with(path, ?)) LIMIT 1", [root, root + "/"],
         ).fetchone():
             raise ValueError("root inventory contains an unrelated path")
         count, total, unreadable = validate_rows(source)
-        if per_root:
+        if per_root or strict_root:
             roots = source.execute("SELECT st_mode FROM selected WHERE path = ?", [root]).fetchmany(2)
             if len(roots) != 1 or roots[0][0] is None or not stat.S_ISDIR(roots[0][0]):
                 raise ValueError("inventory does not identify the scanned root directory")
@@ -359,8 +363,8 @@ def aggregate(db, files, root, scratch, lifecycle_cutoff=None, *, per_root=False
     return count, total, unreadable
 
 
-def publish(args):
-    """Build the report on scratch disk and replace the destination after validation."""
+def publish(args, *, before_replace=None):
+    """Build on scratch disk, then run the caller's final guard before replacement."""
     temporary = None
     destination_temporary = None
     try:
@@ -399,7 +403,10 @@ def publish(args):
             os.close(fd)
             with closing(sqlite3.connect(temporary)) as db:
                 db.executescript(SCHEMA)
-                count, total, unreadable = aggregate(db, files, str(root), scratch, lifecycle_cutoff)
+                count, total, unreadable = aggregate(
+                    db, files, str(root), scratch, lifecycle_cutoff,
+                    strict_root=getattr(args, "strict_root", False),
+                )
                 print("usage: indexing folder report", file=sys.stderr, flush=True)
                 db.execute("CREATE INDEX directories_parent ON directories"
                            "(parent_path, apparent_bytes DESC, path)")
@@ -428,6 +435,8 @@ def publish(args):
                 os.fsync(staged_report.fileno())
             if before != signatures(source_files(source)):
                 raise ValueError("source changed during publication")
+        if before_replace is not None:
+            before_replace(metadata)
         check_output(destination)
         os.replace(destination_temporary, destination)
         destination_temporary = None

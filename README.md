@@ -327,6 +327,68 @@ UV_CACHE_DIR="${TMPDIR:-/tmp}/lustre-dlm-test-cache" PYTHONDONTWRITEBYTECODE=1 \
     tests/test_run_usage.py tests/test_usage.py tests/test_owner_roots.py
 ```
 
+### Refresh usage from the same completed owner capture
+
+The explicit Python helper `pipelines.usage_capture.publish_captured_usage`
+feeds a completed personal-root capture into the existing SQLite usage writer.
+This preserves the directory view used by `gbi data usage`, including visible
+entries owned by collaborators and partial coverage for inaccessible folders.
+The normal scan runner and UID-pair publisher have separate invocation paths.
+
+```python
+from pipelines.usage_capture import publish_captured_usage
+
+completion = publish_captured_usage(
+    verified_personal_capture,
+    nightly_run_id=verified_nightly_run_id,
+    revision=verified_source_revision,
+    fss_usage=owner_fss_measurement_path,
+)
+```
+
+`verified_personal_capture` uses one `ROOT_FIELDS` descriptor from the capture
+contract above. It contains `root`, `status`, `snapshot_at`, `scan_run_id`,
+`job_id`, `execution_uid`, `root_identity` and the pinned `inventory`
+`{path, bytes, sha256}`. The JSONL input must be a canonical, private regular
+file owned by the caller. The root must identify the same caller-owned directory
+by device and inode. Its rows must include exactly one root directory and stay
+beneath that root, retaining the complete owner-visible population across UIDs.
+The snapshot can be complete or partial, with full stat fields for the existing
+lifecycle table. SHA-256 descriptions use base64.
+
+The protected coordinator attests that the original completed job observed the
+root under the recipient's actual UID, GID and supplementary groups, and applies
+its scan-freshness policy before calling this helper. A descriptor supplied by
+an owner or a service's UID-filtered inventory does not establish that authority.
+The helper checks the real/effective caller UID, pinned source bytes, current
+root identity, original snapshot and coverage. It rejects a snapshot older than
+the currently published owner report and rechecks capture/root identity before
+SQLite replacement.
+
+The return value is the Path to `<root>/.gbi/inventory/usage-latest.json`.
+The helper writes schema 1 at `<root>/.gbi/usage.sqlite3`. Both the report and
+completion retain the original snapshot and original private capture path.
+The existing collection lock serializes publication, and the current v3 pointer
+is validated before conversion. Regression tests cover byte preservation of
+that pointer, its pair and the input capture. Conversion failures preserve the
+previous report and completion.
+
+For FSS, pass the existing per-UID measurement through `fss_usage`, or set
+`fss_carry_forward=True` after a failed/conflicting lookup. Carry-forward retains
+the previous observation date and adds its lookup-failure date. Omitting both
+options retains the existing successful-no-counter behavior. The caller reports
+usage completion independently of the UID-pair delivery outcome.
+
+Run the focused synthetic checks with the existing test environment:
+
+```sh
+UV_CACHE_DIR="${TMPDIR:-/tmp}/lustre-dlm-test-cache" PYTHONDONTWRITEBYTECODE=1 \
+    uv run --no-project --python 3.14 --with pytest --with 'duckdb==1.5.6' python -m pytest \
+    -p no:cacheprovider -o addopts= tests/test_usage_capture.py \
+    tests/test_usage.py tests/test_owner_roots.py tests/test_uid_inventory.py \
+    tests/test_run_usage.py tests/test_publish_inventory.py
+```
+
 ### Owner-local pair publication from verified history
 
 `pipelines/publish_inventory.py` installs one completed schema-3 pair as its

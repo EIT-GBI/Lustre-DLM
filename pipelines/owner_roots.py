@@ -60,6 +60,30 @@ def legacy_locations(personal_root, inventory_dir, destination):
             raise ValueError("legacy paths must stay beneath the personal root without aliases")
 
 
+def publish_usage_report(
+            source, destination, root, snapshot, revision, args,
+            *, before_replace=None,
+        ):
+    """Publish one personal capture and return the existing usage result fields."""
+    with redirect_stdout(sys.stderr):
+        result = usage.publish(SimpleNamespace(
+            completed=True, input=str(source), root=str(root), output=str(destination),
+            snapshot_at=snapshot, nightly_run_id=args.nightly_run_id,
+            unused_days=90, notice_days=30, fss_usage=args.fss_usage,
+            fss_carry_forward=getattr(args, "fss_carry_forward", False),
+            strict_root=getattr(args, "strict_root", False),
+        ), before_replace=before_replace)
+    if result:
+        raise ValueError("personal-only report publication failed")
+    return {
+        "status": "complete", "snapshot_at": snapshot,
+        "published_at": datetime.now(UTC).isoformat(), "root": str(root),
+        "inventory": str(source), "report": str(destination), "revision": revision,
+        "report_bytes": destination.stat().st_size,
+        **{f"report_{key}": value for key, value in run_usage.report_counts(destination).items()},
+    }
+
+
 def publish_legacy(source, inventory_dir, destination, root, snapshot, basename, revision, args):
     """Build a fresh personal-only report from the captured personal scan."""
     legacy_locations(root, inventory_dir, destination)
@@ -75,25 +99,13 @@ def publish_legacy(source, inventory_dir, destination, root, snapshot, basename,
                 shutil.copyfileobj(personal, target, length=1024**2)
                 target.flush()
                 os.fsync(target.fileno())
-            with redirect_stdout(sys.stderr):
-                result = usage.publish(SimpleNamespace(
-                    completed=True, input=str(completed), root=str(root), output=str(destination),
-                    snapshot_at=snapshot, nightly_run_id=args.nightly_run_id,
-                    unused_days=90, notice_days=30, fss_usage=args.fss_usage,
-                    fss_carry_forward=getattr(args, "fss_carry_forward", False),
-                ))
-            if result:
-                raise ValueError("personal-only report publication failed")
+            payload = publish_usage_report(
+                completed, destination, root, snapshot, revision, args,
+            )
         except BaseException:
             completed.unlink(missing_ok=True)
             raise
-        run_usage.write_manifest(manifest, {
-            "status": "complete", "snapshot_at": snapshot,
-            "published_at": datetime.now(UTC).isoformat(), "root": str(root),
-            "inventory": str(completed), "report": str(destination), "revision": revision,
-            "report_bytes": destination.stat().st_size,
-            **{f"report_{key}": value for key, value in run_usage.report_counts(destination).items()},
-        })
+        run_usage.write_manifest(manifest, payload)
         run_usage.prune_inventories(inventory_dir, completed)
 
 

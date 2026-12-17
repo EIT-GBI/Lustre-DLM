@@ -61,6 +61,31 @@ def _description(value):
         raise ValueError("capture needs a canonical SHA256 checksum")
 
 
+def validate_capture(item):
+    """Validate one completed or unavailable root-capture descriptor."""
+    if not isinstance(item, dict) or item.keys() != set(ROOT_FIELDS):
+        raise ValueError("root capture metadata is incomplete")
+    _path(item["root"])
+    if item["status"] == "unavailable":
+        if any(item[key] is not None for key in ROOT_FIELDS[2:]):
+            raise ValueError("unavailable roots must have no invented capture")
+        return None
+    if item["status"] not in {"complete", "partial"}:
+        raise ValueError("unsupported root capture status")
+    _uuid(item["scan_run_id"])
+    _number(item["job_id"], 1)
+    _number(item["execution_uid"], maximum=2**32)
+    if datetime.fromisoformat(item["snapshot_at"]).utcoffset() is None:
+        raise ValueError("capture snapshot needs an explicit timezone")
+    identity = item["root_identity"]
+    if not isinstance(identity, dict) or identity.keys() != {"device", "inode"}:
+        raise ValueError("capture needs its observed root identity")
+    pair = (_number(identity["device"], maximum=2**64),
+            _number(identity["inode"], 1, 2**64))
+    _description(item["inventory"])
+    return pair
+
+
 def validate_plan(plan):
     """Reject incomplete identity bindings and whole-root duplicates up front."""
     if (not isinstance(plan, dict) or type(plan.get("schema_version")) is not int
@@ -85,31 +110,14 @@ def validate_plan(plan):
         raise ValueError("captures differ from the expected source roots")
     seen_roots, seen_identities = set(), set()
     for item in roots:
-        if not isinstance(item, dict) or item.keys() != set(ROOT_FIELDS):
-            raise ValueError("root capture metadata is incomplete")
+        pair = validate_capture(item)
         if item["root"] not in expected or item["root"] in seen_roots:
             raise ValueError("duplicate or unexpected source-root capture")
         seen_roots.add(item["root"])
-        if item["status"] == "unavailable":
-            if any(item[key] is not None for key in ROOT_FIELDS[2:]):
-                raise ValueError("unavailable roots must have no invented capture")
-            continue
-        if item["status"] not in {"complete", "partial"}:
-            raise ValueError("unsupported root capture status")
-        _uuid(item["scan_run_id"])
-        _number(item["job_id"], 1)
-        _number(item["execution_uid"], maximum=2**32)
-        if datetime.fromisoformat(item["snapshot_at"]).utcoffset() is None:
-            raise ValueError("capture snapshot needs an explicit timezone")
-        identity = item["root_identity"]
-        if not isinstance(identity, dict) or identity.keys() != {"device", "inode"}:
-            raise ValueError("capture needs its observed root identity")
-        pair = (_number(identity["device"], maximum=2**64),
-                _number(identity["inode"], 1, 2**64))
-        if pair in seen_identities:
-            raise ValueError("duplicate source-root filesystem identity")
-        seen_identities.add(pair)
-        _description(item["inventory"])
+        if pair is not None:
+            if pair in seen_identities:
+                raise ValueError("duplicate source-root filesystem identity")
+            seen_identities.add(pair)
     recipients = plan["recipients"]
     if not isinstance(recipients, list) or not recipients:
         raise ValueError("capture plan needs explicit recipient UIDs")
