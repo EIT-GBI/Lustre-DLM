@@ -327,6 +327,79 @@ UV_CACHE_DIR="${TMPDIR:-/tmp}/lustre-dlm-test-cache" PYTHONDONTWRITEBYTECODE=1 \
     tests/test_run_usage.py tests/test_usage.py tests/test_owner_roots.py
 ```
 
+### Owner-local pair publication from verified history
+
+`pipelines/publish_inventory.py` installs one completed schema-3 pair as its
+actual recipient UID. It does not scan, change identity, grant access, convert
+the files again or alter the existing usage report. The normal collector and
+its `--parquet` default remain unchanged.
+
+The protected caller supplies the exact history receipt and its verified
+`{key, bytes, sha256}` reference from the existing Object Storage writer.
+`sha256` is base64. The receipt must bind this UID/run, root, manifest
+commitment and both immutable object descriptions. This local primitive does
+not contact Object Storage: locally inventing a matching checksum does not
+establish durable history. Delivery of these verified inputs into the owner's
+private execution context remains the service adapter's responsibility.
+
+From the reviewed DLM checkout, with its existing usage environment:
+
+```sh
+python -m pipelines.publish_inventory \
+    --root /mnt/lustre/users/OWNER \
+    --receipt /private/job/receipt.json \
+    --receipt-reference /private/job/verified-receipt-reference.json \
+    --inventory /private/job/inventory.jsonl \
+    --parquet /private/job/inventory.parquet
+```
+
+This first-publication form requires no existing `latest.json`. For replacement,
+pass `--previous-sha256` with the lowercase hexadecimal SHA-256 of the observed
+current pointer. The Python entrypoint is
+`publish_latest(root, receipt_path, receipt_reference, jsonl, parquet,
+previous_sha256=...)`. All file inputs must be canonical, caller-owned, private
+regular files without symlinks or additional hard links. The recipient must
+match both the real and effective calling UID; this API cannot publish another
+user's pair. Existing legacy or foreign manifests are refused without changes.
+
+Under the existing `.collection.lock`, the publisher verifies each file's
+checksum and size while copying it once into private staging. In the same
+JSONL pass it checks every row's actual `st_uid` and the full row count. JSONL
+rows are bounded to 1 MiB; larger records fail explicitly. The protected
+producer's verified JSONL/Parquet equivalence is retained through the exact
+file checksums, without a second full Parquet scan. Both files finish and reach
+disk before their deterministic dated/run-specific names are installed.
+One atomic `latest.json` replacement then exposes the pair; files and manifest
+are `0600` inside the private `0700` inventory directory.
+
+The local v3 manifest retains the source metadata and coverage, uses absolute
+same-directory `inventory`/`parquet` paths with matching stems, and adds the
+exact history `receipt` reference. This matches the existing login reader's
+path and permission checks. A stale observed pointer, older snapshot, conflicting
+completed file or concurrent collector fails closed. An exact retry verifies
+and reuses completed files without rereading the source pair, including a retry
+after the atomic pointer already switched.
+
+**Retirement is separate.** This primitive never removes the previous completed
+pair, legacy inventory, usage SQLite or researcher data. Its own temporary
+staging is removed on ordinary exit. Abrupt process death can leave staging or
+an unreferenced completed file; retry keeps the current pointer usable and can
+finish the same verified pair, but does not guess which abandoned files to
+remove. The protected integration still needs receipt-backed superseded/failed
+output cleanup under the same lock, including crash recovery and migration of
+an existing legacy pointer. Until that integration is complete, this primitive
+does not establish latest-only local retention or enable nightly production.
+
+Run the local publication and compatibility tests with scratch outside the
+checkout:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider -o addopts= \
+    --basetemp="${TMPDIR:-/tmp}/lustre-local-publication-tests" \
+    tests/test_publish_inventory.py tests/test_uid_inventory.py \
+    tests/test_inventory.py tests/test_run_usage.py tests/test_usage.py
+```
+
 ### Explicit mapped project and shared roots
 
 The sealed nightly path accepts repeated `--additional-root` options. The

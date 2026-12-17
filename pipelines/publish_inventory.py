@@ -1,0 +1,274 @@
+"""Install one owner's verified inventory pair, leaving retirement separate."""
+
+import argparse
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import stat
+import tempfile
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta
+from pathlib import Path
+
+if __package__:
+    from . import inventory, run_usage, uid_inventory
+else:
+    import inventory
+    import run_usage
+    import uid_inventory
+
+
+MAX_RECEIPT_BYTES = 64 * 1024
+MAX_MANIFEST_BYTES = 512 * 1024
+CHUNK_BYTES = 1024**2
+MANIFEST_FIELDS = (
+    "schema_version", "inventory_schema_version", "owner", "uid",
+    "nightly_run_id", "job_id", "execution_uid", "root", "snapshot_at",
+    "status", "coverage_status", "entries", "roots",
+)
+
+
+def _sha256(body):
+    return base64.b64encode(hashlib.sha256(body).digest()).decode("ascii")
+
+
+def _stamp(value):
+    result = datetime.fromisoformat(value)
+    if result.utcoffset() != timedelta(0):
+        raise ValueError("inventory snapshot must use UTC")
+    return result
+
+
+@contextmanager
+def _file(path):
+    before = uid_inventory._private(path)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        if uid_inventory._identity(os.fstat(source.fileno())) != uid_inventory._identity(before):
+            raise ValueError("inventory input changed while opening")
+        yield source
+        if any(uid_inventory._identity(info) != uid_inventory._identity(before) for info in (
+            os.fstat(source.fileno()), path.stat(follow_symlinks=False),
+        )):
+            raise ValueError("inventory input changed while reading")
+
+
+def _read(path, maximum):
+    with _file(path) as source:
+        raw = source.read(maximum + 1)
+    if len(raw) > maximum:
+        raise ValueError("inventory metadata exceeds its supported size")
+    return raw
+
+
+def _pointer(path):
+    try:
+        path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return _read(path, MAX_MANIFEST_BYTES)
+
+
+def _directory(path, private=False):
+    info = path.stat(follow_symlinks=False)
+    if (path.resolve(strict=True) != path or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & (0o077 if private else 0o022)):
+        raise ValueError("publication directory must be canonical, caller-owned and protected")
+
+
+def _sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _receipt(path, reference, root):
+    raw = _read(path, MAX_RECEIPT_BYTES)
+    if (not isinstance(reference, dict)
+            or reference.keys() != {"key", "bytes", "sha256"}
+            or type(reference["bytes"]) is not int
+            or reference["bytes"] != len(raw) or reference["sha256"] != _sha256(raw)):
+        raise ValueError("history receipt differs from its verified reference")
+    receipt = inventory._read(raw)
+    manifest = {key: receipt[key] for key in MANIFEST_FIELDS}
+    uid_inventory._uuid(manifest["nightly_run_id"])
+    if (type(manifest["uid"]) is not int or manifest["uid"] != os.getuid()
+            or os.geteuid() != os.getuid() or manifest["uid"] <= 0):
+        raise ValueError("inventory recipient differs from the actual caller UID")
+    if (manifest["root"] != str(root)
+            or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 3
+            or type(manifest["inventory_schema_version"]) is not int
+            or manifest["inventory_schema_version"] != 3
+            or manifest["status"] != "complete"
+            or manifest["coverage_status"] not in {"complete", "partial"}
+            or not isinstance(manifest["owner"], str) or not manifest["owner"]):
+        raise ValueError("history receipt is not a completed inventory for this root")
+    uid_inventory._number(manifest["entries"])
+    _stamp(manifest["snapshot_at"])
+    manifest["roots"] = sorted(manifest["roots"], key=lambda item: item["root"])
+    commitment = hashlib.sha256(inventory._encode(manifest)[:-1]).hexdigest()
+    if receipt.get("inventory_manifest_sha256") != commitment:
+        raise ValueError("history receipt manifest commitment differs")
+    prefix = f"inventory/{manifest['uid']}/{manifest['nightly_run_id']}"
+    if reference["key"] != f"{prefix}/receipt.json":
+        raise ValueError("history receipt key differs from its UID and run")
+    for kind, suffix in (("inventory", "jsonl"), ("parquet", "parquet")):
+        item = receipt[kind]
+        if item["key"] != f"{prefix}/inventory.{suffix}":
+            raise ValueError("inventory object key differs from its UID and run")
+        uid_inventory._description({
+            "path": str(root), "bytes": item["bytes"], "sha256": item["sha256"],
+        })
+        if not (0 if kind == "inventory" else 1) <= item["bytes"] <= run_usage.MAX_RECORD_BYTES:
+            raise ValueError("inventory artifact exceeds its supported size")
+    return receipt, manifest
+
+
+def _verify(source_path, description, uid, entries=None, output=None):
+    """Hash while copying; inspect JSONL ownership in that same bounded pass."""
+    digest, size, count = hashlib.sha256(), 0, 0
+    destination = nullcontext(None) if output is None else os.fdopen(
+        os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+    )
+    with destination as target, _file(source_path) as source:
+        if os.fstat(source.fileno()).st_size != description["bytes"]:
+            raise ValueError("inventory file size differs from verified history")
+        read = source.read if entries is None else source.readline
+        while chunk := read(CHUNK_BYTES + (entries is not None)):
+            if entries is not None:
+                if len(chunk) > CHUNK_BYTES:
+                    raise ValueError("inventory row exceeds the bounded publication reader")
+                row = inventory._read(chunk)
+                if type(row.get("st_uid")) is not int or row["st_uid"] != uid:
+                    raise ValueError("inventory row belongs to another UID")
+                count += 1
+            digest.update(chunk)
+            size += len(chunk)
+            if size > description["bytes"]:
+                raise ValueError("inventory grew during publication")
+            if target is not None:
+                target.write(chunk)
+        if (size != description["bytes"]
+                or base64.b64encode(digest.digest()).decode("ascii") != description["sha256"]
+                or (entries is not None and count != entries)):
+            raise ValueError("inventory bytes or row count differ from verified history")
+        if target is not None:
+            target.flush()
+            os.fsync(target.fileno())
+
+
+def publish_latest(
+            root, receipt_path, receipt_reference, jsonl, parquet,
+            *, previous_sha256=None
+        ):
+    """Publish a pinned history pair as the calling owner, without retiring data.
+
+    The caller supplies the exact receipt reference from the trusted writer's
+    verified Object Storage result. A locally supplied checksum is not proof
+    of that verification. Sources are private files readable as this UID.
+    ``previous_sha256`` is the hex digest of the observed latest.json, or None
+    for an absent pointer. Exact retries also accept the already committed pair.
+    """
+    root, receipt_path, jsonl, parquet = [
+        Path(uid_inventory._path(str(value)))
+        for value in (root, receipt_path, jsonl, parquet)
+    ]
+    _directory(root)
+    receipt, manifest = _receipt(receipt_path, receipt_reference, root)
+    if previous_sha256 is not None and (
+        not isinstance(previous_sha256, str) or len(previous_sha256) != 64
+        or set(previous_sha256) - set("0123456789abcdef")
+    ):
+        raise ValueError("previous manifest digest must be canonical SHA256")
+    parent, directory = root / ".gbi", root / ".gbi" / "inventory"
+    for path, private in ((parent, False), (directory, True)):
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            created = False
+        else:
+            created = True
+        _directory(path, private)
+        if created:
+            _sync_directory(path.parent)
+    latest = directory / "latest.json"
+    basename = ("lustre-" + _stamp(manifest["snapshot_at"]).strftime("%Y%m%dT%H%M%SZ-")
+                + manifest["nightly_run_id"])
+    files = {"inventory": directory / (basename + ".jsonl"),
+             "parquet": directory / (basename + ".parquet")}
+    manifest.update({key: str(path) for key, path in files.items()})
+    manifest.update(receipt=dict(receipt_reference),
+                    inventory_manifest_sha256=receipt["inventory_manifest_sha256"])
+    expected = (json.dumps(manifest, sort_keys=True) + "\n").encode("utf-8")
+    if len(expected) > MAX_MANIFEST_BYTES:
+        raise ValueError("local inventory manifest exceeds its supported size")
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(directory / ".collection.lock", flags, 0o600), "a+") as lock:
+        info = os.fstat(lock.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022 or info.st_nlink != 1):
+            raise ValueError("collection lock is not a protected caller-owned file")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before = _pointer(latest)
+        committed = before == expected
+        if not committed:
+            observed = hashlib.sha256(before).hexdigest() if before is not None else None
+            if observed != previous_sha256:
+                raise ValueError("latest inventory changed since the caller observed it")
+            if before is not None:
+                previous = inventory._read(before)
+                if (previous.get("schema_version") != 3 or previous.get("uid") != manifest["uid"]
+                        or previous.get("root") != str(root)):
+                    raise ValueError("existing legacy or foreign manifest must remain unchanged")
+                if (previous["nightly_run_id"] == manifest["nightly_run_id"]
+                        or _stamp(previous["snapshot_at"]) > _stamp(manifest["snapshot_at"])):
+                    raise ValueError("inventory publication would rebind or roll back a snapshot")
+        with tempfile.TemporaryDirectory(prefix=".publish-", dir=directory) as temporary:
+            staged = {}
+            for kind, source in (("inventory", jsonl), ("parquet", parquet)):
+                target = files[kind]
+                entries = manifest["entries"] if kind == "inventory" else None
+                if target.exists() or target.is_symlink():
+                    _verify(target, receipt[kind], manifest["uid"], entries)
+                elif committed:
+                    raise ValueError("current inventory pair is missing a published file")
+                else:
+                    pending = Path(temporary) / target.name
+                    _verify(source, receipt[kind], manifest["uid"], entries, pending)
+                    staged[target] = pending
+            # Both closed files have been verified before either becomes current.
+            for target, pending in staged.items():
+                if target.exists() or target.is_symlink():
+                    raise ValueError("completed inventory target appeared during publication")
+                os.rename(pending, target)
+            _sync_directory(directory)
+            if not committed:
+                current = _pointer(latest)
+                if current != before:
+                    raise ValueError("latest inventory changed during publication")
+                run_usage.write_manifest(latest, manifest)
+                _sync_directory(directory)
+    return latest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("root", "receipt", "receipt-reference", "inventory", "parquet"):
+        parser.add_argument("--" + name, required=True)
+    parser.add_argument("--previous-sha256")
+    args = parser.parse_args()
+    reference = inventory._read(_read(Path(args.receipt_reference), MAX_RECEIPT_BYTES))
+    publish_latest(
+        args.root, args.receipt, reference, args.inventory, args.parquet,
+        previous_sha256=args.previous_sha256,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
