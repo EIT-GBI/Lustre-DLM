@@ -5,8 +5,10 @@ import fcntl
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -473,6 +475,94 @@ def test_malformed_foreign_or_newer_legacy_pointer_remains_untouched(tmp_path, m
     assert not list(latest.parent.glob("*.parquet"))
     if change not in {"missing", "symlink"}:
         assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("parquet", [False, True])
+def test_normal_usage_keeps_v3_pointer_and_returns_unchanged_completion_payload(tmp_path, monkeypatch, parquet):
+    value = prepared(tmp_path)
+    latest = publish(value)
+    before = latest.read_bytes()
+    current = json.loads(before)
+    original_pair = {Path(current[key]): Path(current[key]).read_bytes() for key in ("inventory", "parquet")}
+    output = value.root / ".gbi" / "usage.sqlite3"
+    output.write_bytes(b"previous report")
+    bridge, result = legacy_pointer(value, monkeypatch, parquet=parquet)
+    assert bridge == latest.with_name("usage-latest.json")
+    assert latest.read_bytes() == before
+    assert all(path.read_bytes() == raw for path, raw in original_pair.items())
+    assert result["status"] == result["report_status"] == "complete"
+    assert (result["root"], result["report"]) == (str(value.root), str(output))
+    assert result["report_entries"] == "2" and result["report_apparent_bytes"] == "7"
+    assert "schema_version" not in result and "uid" not in result
+    assert Path(result["inventory"]).is_file()
+    with closing(sqlite3.connect(output)) as db:
+        metadata = dict(db.execute("SELECT * FROM metadata"))
+        assert metadata["root"] == result["root"] and metadata["owner_uid"] == str(os.getuid())
+        assert metadata["source"] == result["inventory"]
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    # A later usage refresh replaces the one stable bridge, never the v3 pointer.
+    repeated, _ = legacy_pointer(value, monkeypatch, parquet=parquet)
+    assert repeated == bridge and latest.read_bytes() == before
+
+
+@pytest.mark.parametrize("change", ["uid", "commitment", "root", "schema", "receipt", "pair", "shared"])
+def test_usage_refuses_invalid_v3_before_scanning_or_replacing_sqlite(tmp_path, monkeypatch, change):
+    value = prepared(tmp_path)
+    latest = publish(value)
+    current = json.loads(latest.read_bytes())
+    output = value.root / ".gbi" / "usage.sqlite3"
+    output.write_bytes(b"retained report")
+    if change == "uid":
+        current["uid"] += 1
+    elif change == "commitment":
+        current["inventory_manifest_sha256"] = "a" * 64
+    elif change == "root":
+        current["root"] += "/other"
+    elif change == "schema":
+        current["schema_version"] = 4
+    elif change == "receipt":
+        del current["receipt"]
+    elif change == "pair":
+        Path(current["parquet"]).unlink()
+    else:
+        Path(current["parquet"]).chmod(0o644)
+    publication.run_usage.write_manifest(latest, current)
+    before = latest.read_bytes()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        legacy_pointer(value, monkeypatch)
+    assert latest.read_bytes() == before and output.read_bytes() == b"retained report"
+    assert not latest.with_name("usage-latest.json").exists()
+
+
+@pytest.mark.parametrize("adopted", [False, True])
+def test_usage_cli_stdout_identifies_the_actual_legacy_completion_file(tmp_path, adopted):
+    value = prepared(tmp_path)
+    latest = publish(value) if adopted else value.root / ".gbi" / "inventory" / "latest.json"
+    before = latest.read_bytes() if adopted else None
+    row = inventory._read(value.jsonl.read_bytes().splitlines()[0])
+    raw = inventory._encode({**row, "path": str(value.root), "name": value.root.name,
+                             "st_mode": 0o40700, "st_size": 0}) + inventory._encode(row)
+    scanner = tmp_path / "synthetic-stat"
+    scanner.write_text(
+        f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+        "output = next(arg.removeprefix('--outfile=') for arg in sys.argv if arg.startswith('--outfile='))\n"
+        f"Path(output).write_bytes({raw!r})\n"
+    )
+    scanner.chmod(0o700)
+    result = subprocess.run([
+        sys.executable, "pipelines/run_usage.py", "--root", str(value.root),
+        "--inventory-dir", str(latest.parent), "--output", str(value.root / ".gbi" / "usage.sqlite3"),
+        "--stat-command", str(scanner),
+    ], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    completion = latest.with_name("usage-latest.json") if adopted else latest
+    assert result.stdout == str(completion) + "\n"
+    assert str(value.root / ".gbi" / "usage.sqlite3") in result.stderr
+    payload = json.loads(completion.read_bytes())
+    assert payload["report_status"] == "complete" and payload["root"] == str(value.root)
+    assert payload["report_entries"] == "2" and payload["report_apparent_bytes"] == "7"
+    if adopted:
+        assert latest.read_bytes() == before
 
 
 def test_maintained_entrypoint_uses_the_same_publication_path(tmp_path):

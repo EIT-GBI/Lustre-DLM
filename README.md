@@ -331,8 +331,8 @@ UV_CACHE_DIR="${TMPDIR:-/tmp}/lustre-dlm-test-cache" PYTHONDONTWRITEBYTECODE=1 \
 
 `pipelines/publish_inventory.py` installs one completed schema-3 pair as its
 actual recipient UID. It does not scan, change identity, grant access, convert
-the files again or alter the existing usage report. The normal collector and
-its `--parquet` default remain unchanged.
+the files again or alter the existing usage report. It does not enable the
+normal collector's `--parquet` switch.
 
 The protected caller supplies the exact history receipt and its verified
 `{key, bytes, sha256}` reference from the existing Object Storage writer.
@@ -386,6 +386,25 @@ path and permission checks. A stale observed pointer, older snapshot, conflictin
 completed file or concurrent collector fails closed. An exact retry verifies
 and reuses completed files without rereading the source pair, including a retry
 after the atomic pointer already switched.
+
+Both ordinary usage collection and the mapped-root personal usage writer
+inspect the current pointer under the same collection lock. Once this
+publisher's v3 pointer is present, they preserve it and both paired files,
+continue updating the ordinary SQLite report, and write their unchanged usage
+completion payload to one stable `usage-latest.json` instead. A malformed or
+foreign v3 pointer prevents that personal replacement. The preservation check
+validates the manifest commitment, UID/root/receipt binding, canonical pair
+paths and private file identities without hashing the large pair again; it
+does not establish new history verification or authorize cleanup. Existing
+unpaired JSONL pruning and the default-off Parquet switch are unchanged.
+
+The `lustre-dlm-usage` CLI writes its actual completion pathname to stdout;
+the nested SQLite publisher writes its diagnostic pathname to stderr. Callers
+must use that returned pathname, which is `latest.json` before v3 adoption and
+`usage-latest.json` afterwards. A callback hardcoded to read `latest.json`
+must be updated with the same release. Mapped collection still returns its
+job-local combined completion manifest; only the personal usage pointer uses
+the stable bridge. No legacy report fields are added to the v3 pointer.
 
 **Retirement is separate.** This primitive never removes the previous completed
 pair, legacy inventory, usage SQLite or researcher data. Its own temporary

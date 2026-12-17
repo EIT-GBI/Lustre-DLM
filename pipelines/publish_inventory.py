@@ -36,6 +36,8 @@ def _sha256(body):
 
 
 def _stamp(value):
+    if not isinstance(value, str):
+        raise ValueError("inventory snapshot must use UTC")  # noqa: TRY004 - invalid stored metadata
     result = datetime.fromisoformat(value)
     if result.utcoffset() != timedelta(0):
         raise ValueError("inventory snapshot must use UTC")
@@ -88,15 +90,10 @@ def _sync_directory(path):
         os.close(descriptor)
 
 
-def _receipt(path, reference, root):
-    raw = _read(path, MAX_RECEIPT_BYTES)
-    if (not isinstance(reference, dict)
-            or reference.keys() != {"key", "bytes", "sha256"}
-            or type(reference["bytes"]) is not int
-            or reference["bytes"] != len(raw) or reference["sha256"] != _sha256(raw)):
-        raise ValueError("history receipt differs from its verified reference")
-    receipt = inventory._read(raw)
-    manifest = {key: receipt[key] for key in MANIFEST_FIELDS}
+def _manifest(value, root):
+    if not isinstance(value, dict) or not set(MANIFEST_FIELDS) <= value.keys():
+        raise ValueError("inventory manifest is missing required metadata")
+    manifest = {key: value[key] for key in MANIFEST_FIELDS}
     uid_inventory._uuid(manifest["nightly_run_id"])
     if (type(manifest["uid"]) is not int or manifest["uid"] != os.getuid()
             or os.geteuid() != os.getuid() or manifest["uid"] <= 0):
@@ -106,15 +103,34 @@ def _receipt(path, reference, root):
             or type(manifest["inventory_schema_version"]) is not int
             or manifest["inventory_schema_version"] != 3
             or manifest["status"] != "complete"
-            or manifest["coverage_status"] not in {"complete", "partial"}
+            or manifest["coverage_status"] not in ("complete", "partial")
             or not isinstance(manifest["owner"], str) or not manifest["owner"]):
         raise ValueError("history receipt is not a completed inventory for this root")
     uid_inventory._number(manifest["entries"])
+    uid_inventory._number(manifest["job_id"], minimum=1)
+    uid_inventory._number(manifest["execution_uid"], minimum=1)
     _stamp(manifest["snapshot_at"])
+    if not isinstance(manifest["roots"], list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("root"), str)
+        for item in manifest["roots"]
+    ):
+        raise ValueError("inventory manifest has invalid root coverage")
     manifest["roots"] = sorted(manifest["roots"], key=lambda item: item["root"])
     commitment = hashlib.sha256(inventory._encode(manifest)[:-1]).hexdigest()
-    if receipt.get("inventory_manifest_sha256") != commitment:
+    if value.get("inventory_manifest_sha256") != commitment:
         raise ValueError("history receipt manifest commitment differs")
+    return manifest
+
+
+def _receipt(path, reference, root):
+    raw = _read(path, MAX_RECEIPT_BYTES)
+    if (not isinstance(reference, dict)
+            or reference.keys() != {"key", "bytes", "sha256"}
+            or type(reference["bytes"]) is not int
+            or reference["bytes"] != len(raw) or reference["sha256"] != _sha256(raw)):
+        raise ValueError("history receipt differs from its verified reference")
+    receipt = inventory._read(raw)
+    manifest = _manifest(receipt, root)
     prefix = f"inventory/{manifest['uid']}/{manifest['nightly_run_id']}"
     if reference["key"] != f"{prefix}/receipt.json":
         raise ValueError("history receipt key differs from its UID and run")
@@ -128,6 +144,46 @@ def _receipt(path, reference, root):
         if not (0 if kind == "inventory" else 1) <= item["bytes"] <= run_usage.MAX_RECORD_BYTES:
             raise ValueError("inventory artifact exceeds its supported size")
     return receipt, manifest
+
+
+def legacy_result_path(root, directory):
+    """Select a usage result under the caller's held collection lock.
+
+    Preserve a valid v3 pointer without reading the large immutable pair again.
+    This metadata check permits only retention, not new history attestation or
+    cleanup. Ordinary usage callers retain their existing completion payload.
+    """
+    latest = directory / "latest.json"
+    raw = _pointer(latest)
+    if raw is None:
+        return latest
+    value = inventory._read(raw)
+    if "schema_version" not in value:
+        return latest
+    manifest = _manifest(value, root)
+    _directory(root)
+    _directory(directory, private=True)
+    if directory != root / ".gbi" / "inventory":
+        raise ValueError("current v3 inventory is outside its owner-local directory")
+    reference = value.get("receipt")
+    if (not isinstance(reference, dict) or reference.keys() != {"key", "bytes", "sha256"}
+            or reference["key"] != f"inventory/{manifest['uid']}/{manifest['nightly_run_id']}/receipt.json"):
+        raise ValueError("current v3 inventory lacks its exact history receipt reference")
+    uid_inventory._description({
+        "path": str(root), "bytes": reference["bytes"], "sha256": reference["sha256"],
+    })
+    if not 0 < reference["bytes"] <= MAX_RECEIPT_BYTES:
+        raise ValueError("current v3 history receipt exceeds its supported size")
+    basename = ("lustre-" + _stamp(manifest["snapshot_at"]).strftime("%Y%m%dT%H%M%SZ-")
+                + manifest["nightly_run_id"])
+    for kind, suffix in (("inventory", "jsonl"), ("parquet", "parquet")):
+        path = directory / f"{basename}.{suffix}"
+        if value.get(kind) != str(path):
+            raise ValueError("current v3 inventory pair is outside its dated run scope")
+        with _file(path) as source:
+            if not (0 if kind == "inventory" else 1) <= os.fstat(source.fileno()).st_size <= run_usage.MAX_RECORD_BYTES:
+                raise ValueError("current v3 inventory artifact exceeds its supported size")
+    return directory / "usage-latest.json"
 
 
 def _verify(source_path, description, uid, entries=None, output=None):

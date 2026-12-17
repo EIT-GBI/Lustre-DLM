@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_publish_inventory import prepared, publish
 
 from pipelines import owner_roots, run_usage
 
@@ -337,6 +338,44 @@ def test_legacy_bytes_never_receive_mapped_paths_or_combined_metadata(world):
         metadata = dict(db.execute("SELECT * FROM metadata"))
         assert metadata["source"] == legacy["inventory"]
         assert db.execute("SELECT name FROM sqlite_master WHERE name='lifecycle_roots'").fetchone() is None
+
+
+def test_mapped_normal_entry_keeps_v3_and_refreshes_personal_usage(world):
+    value = prepared(world.base, root=Path(PERSONAL))
+    latest = publish(value)
+    before = latest.read_bytes()
+    current = json.loads(before)
+    pair = {Path(current[key]): Path(current[key]).read_bytes() for key in ("inventory", "parquet")}
+    result = collect(world)
+    assert result["legacy_report_status"] == "published"
+    assert result["records_stage_status"] == "staged"
+    assert latest.read_bytes() == before
+    assert all(path.read_bytes() == raw for path, raw in pair.items())
+    usage = json.loads(latest.with_name("usage-latest.json").read_bytes())
+    assert usage["report_status"] == "complete" and usage["root"] == PERSONAL
+    assert usage["report"] == world.args.output and "schema_version" not in usage
+    assert usage["report_entries"] == "2" and usage["report_apparent_bytes"] == "14"
+    with closing(sqlite3.connect(world.args.output)) as db:
+        metadata = dict(db.execute("SELECT * FROM metadata"))
+        assert metadata["source"] == usage["inventory"]
+        assert db.execute("SELECT path FROM lifecycle_files").fetchall() == [(PERSONAL + "/old",)]
+        assert "root_path" not in {row[1] for row in db.execute("PRAGMA table_info(lifecycle_files)")}
+
+
+def test_invalid_v3_blocks_personal_replacement_but_keeps_sealed_mapped_result(world):
+    value = prepared(world.base, root=Path(PERSONAL))
+    latest = publish(value)
+    current = json.loads(latest.read_bytes())
+    current["inventory_manifest_sha256"] = "a" * 64
+    run_usage.write_manifest(latest, current)
+    before = latest.read_bytes()
+    output = Path(world.args.output)
+    output.write_bytes(b"previous ordinary usage")
+    result = collect(world)
+    assert result["legacy_report_status"] == "failed"
+    assert result["records_stage_status"] == "staged"
+    assert latest.read_bytes() == before and output.read_bytes() == b"previous ordinary usage"
+    assert not latest.with_name("usage-latest.json").exists()
 
 
 def test_omitted_legacy_option_retains_every_personal_file(world):
