@@ -165,6 +165,76 @@ For development, use `.venv/bin/python pipelines/run_usage.py` with the same
 arguments after installing the `usage` extra. The production wrapper sets
 `LUSTRE_DLM_PYTHON` and `LUSTRE_DLM_REVISION`.
 
+### Matching JSONL and Parquet
+
+Pass **`--parquet`** to opt in to conversion in the ordinary single-root
+runner. It calls `pipelines/inventory.py` after the scanner finishes and
+before publishing its usage report. It writes the
+completed JSONL and a matching `.parquet` file, then adds `parquet` and the
+full `entries` count to `latest.json`. Existing `inventory`, report fields,
+SQLite totals and FSS observations keep their meaning. The stat scanner is
+unchanged; conversion reads only its completed metadata, never file contents.
+Without `--parquet`, the original raw JSONL, SQLite and manifest path is
+unchanged and no conversion runs. The switch remains off until verified
+Object Storage history acknowledgements and latest-only cleanup are integrated.
+It cannot yet be combined with `--additional-root`.
+
+For an already captured fixture, use the same production converter directly:
+
+```python
+from pipelines.inventory import write_pair
+
+write_pair("raw.jsonl", "completed.jsonl", "completed.parquet", "/scratch/root")
+```
+
+Omit the final argument only when each row already contains `source_root`,
+as in the agreed multi-root fixture. Output paths must not already exist.
+
+Each JSONL row gains the scan's `source_root` and `last_used`, the exact
+maximum of `st_atime_ns`, `st_mtime_ns` and `st_ctime_ns`. All three must be
+signed int64 epoch-nanosecond integers; otherwise `last_used` is null. Keep
+the original seconds, nanoseconds, mode/type, UID/GID, link count, inode,
+error code and any additional fields. Missing fields become explicit nulls
+in both formats. No rows are filtered or deduplicated, including rows with
+another UID or an error. An existing conflicting derived value fails the
+conversion instead of being silently overwritten.
+
+Parquet sorts `last_used ASC NULLS LAST, path ASC` with ZSTD and row groups
+of at most 122,880 rows, including per-column statistics. Normal nanosecond
+columns and `last_used` are `BIGINT`; inodes use `UBIGINT` to preserve the
+filesystem's full 64 bits. Unexpected stat value types and extra fields use
+Parquet's JSON logical type to retain their original values. Such exceptional
+values are not evidence of valid metadata; consumers still require valid
+stat types and complete source-root coverage. Malformed JSON or values
+DuckDB cannot represent fail the attempt without advancing the manifest.
+
+Conversion uses the existing DuckDB memory cap, one thread, and private
+node-local scratch for normalization and sort spills. Temporary files are
+removed on success or failure. It compares the completed Parquet's record
+count and order-independent SHA-256 row multiset with the enriched JSONL,
+including duplicates, before copying the closed Parquet to a private 0600
+destination. A later report-publication failure removes both new files and
+retains the previous pair, manifest and report.
+
+This is the format-conversion slice. Whole-root collection and per-UID
+partitioning remain separate: a per-root file can contain mixed UIDs and is
+not labelled as a completed per-UID schema-3 manifest. The existing Slurm
+completion marker still stages JSONL and SQLite; the coordinated v3 sealing
+path must add the Parquet and complete-root provenance. Earlier completed
+pairs are retained until their Object Storage history is verified; the
+legacy pruner does not delete paired snapshots without that proof. Integrate
+verified history publication and latest-only cleanup before enabling
+`--parquet` in nightly production. Current collection locks remain in use.
+
+Run the converter and its normal usage-runner checks with the existing usage
+extra (test caches and temporary output stay outside the checkout):
+
+```sh
+UV_CACHE_DIR="${TMPDIR:-/tmp}/lustre-dlm-test-cache" PYTHONDONTWRITEBYTECODE=1 \
+    uv run --no-project --python 3.14 --with pytest --with duckdb python -m pytest \
+    -p no:cacheprovider -o addopts= tests/test_inventory.py tests/test_run_usage.py tests/test_usage.py
+```
+
 ### Explicit mapped project and shared roots
 
 The sealed nightly path accepts repeated `--additional-root` options. The
