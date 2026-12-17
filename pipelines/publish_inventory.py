@@ -1,4 +1,4 @@
-"""Install one owner's verified inventory pair, leaving retirement separate."""
+"""Publish owner inventory pairs and explicitly retire verified prior pairs."""
 
 import argparse
 import base64
@@ -90,6 +90,25 @@ def _sync_directory(path):
         os.close(descriptor)
 
 
+@contextmanager
+def _collection_lock(directory):
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(directory / ".collection.lock", flags, 0o600), "a+") as lock:
+        info = os.fstat(lock.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022 or info.st_nlink != 1):
+            raise ValueError("collection lock is not a protected caller-owned file")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _pair_paths(directory, manifest):
+    basename = ("lustre-" + _stamp(manifest["snapshot_at"]).strftime("%Y%m%dT%H%M%SZ-")
+                + manifest["nightly_run_id"])
+    return {"inventory": directory / (basename + ".jsonl"),
+            "parquet": directory / (basename + ".parquet")}
+
+
 def _manifest(value, root):
     if not isinstance(value, dict) or not set(MANIFEST_FIELDS) <= value.keys():
         raise ValueError("inventory manifest is missing required metadata")
@@ -174,10 +193,7 @@ def legacy_result_path(root, directory):
     })
     if not 0 < reference["bytes"] <= MAX_RECEIPT_BYTES:
         raise ValueError("current v3 history receipt exceeds its supported size")
-    basename = ("lustre-" + _stamp(manifest["snapshot_at"]).strftime("%Y%m%dT%H%M%SZ-")
-                + manifest["nightly_run_id"])
-    for kind, suffix in (("inventory", "jsonl"), ("parquet", "parquet")):
-        path = directory / f"{basename}.{suffix}"
+    for kind, path in _pair_paths(directory, manifest).items():
         if value.get(kind) != str(path):
             raise ValueError("current v3 inventory pair is outside its dated run scope")
         with _file(path) as source:
@@ -316,23 +332,14 @@ def publish_latest(
         if created:
             _sync_directory(path.parent)
     latest = directory / "latest.json"
-    basename = ("lustre-" + _stamp(manifest["snapshot_at"]).strftime("%Y%m%dT%H%M%SZ-")
-                + manifest["nightly_run_id"])
-    files = {"inventory": directory / (basename + ".jsonl"),
-             "parquet": directory / (basename + ".parquet")}
+    files = _pair_paths(directory, manifest)
     manifest.update({key: str(path) for key, path in files.items()})
     manifest.update(receipt=dict(receipt_reference),
                     inventory_manifest_sha256=receipt["inventory_manifest_sha256"])
     expected = (json.dumps(manifest, sort_keys=True) + "\n").encode("utf-8")
     if len(expected) > MAX_MANIFEST_BYTES:
         raise ValueError("local inventory manifest exceeds its supported size")
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(directory / ".collection.lock", flags, 0o600), "a+") as lock:
-        info = os.fstat(lock.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o022 or info.st_nlink != 1):
-            raise ValueError("collection lock is not a protected caller-owned file")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _collection_lock(directory):
         before = _pointer(latest)
         committed = before == expected
         if not committed:
@@ -376,6 +383,70 @@ def publish_latest(
                 run_usage.write_manifest(latest, manifest)
                 _sync_directory(directory)
     return latest
+
+
+def retire_verified(root, receipt_path, receipt_reference, *, current_sha256):
+    """Retire one prior v3 pair proved by the trusted history caller.
+
+    The receipt reference must come from independent Object Storage
+    verification, as for publish_latest; a self-computed local digest is not
+    proof. Reader coordination belongs to the caller. No publication path or
+    CLI invokes this opt-in helper automatically.
+    """
+    root, receipt_path = [
+        Path(uid_inventory._path(str(value))) for value in (root, receipt_path)
+    ]
+    directory = root / ".gbi" / "inventory"
+    for path, private in ((root, False), (root / ".gbi", False), (directory, True)):
+        _directory(path, private)
+    receipt, prior = _receipt(receipt_path, receipt_reference, root)
+    if (not isinstance(current_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", current_sha256)):
+        raise ValueError("current manifest digest must be canonical SHA256")
+    latest = directory / "latest.json"
+    with _collection_lock(directory):
+        before = _pointer(latest)
+        if before is None or hashlib.sha256(before).hexdigest() != current_sha256:
+            raise ValueError("latest inventory changed since the caller observed it")
+        current = _manifest(inventory._read(before), root)
+        if (prior["nightly_run_id"] == current["nightly_run_id"]
+                or _stamp(prior["snapshot_at"]) >= _stamp(current["snapshot_at"])):
+            raise ValueError("retirement requires a strictly older non-current snapshot")
+        if legacy_result_path(root, directory) != directory / "usage-latest.json":
+            raise ValueError("retirement requires a current v3 inventory pair")
+        current_files = {
+            path: uid_inventory._identity(uid_inventory._private(path))
+            for path in _pair_paths(directory, current).values()
+        }
+        verified, absent = {}, []
+        for kind, path in _pair_paths(directory, prior).items():
+            try:
+                path.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                absent.append(str(path))
+                continue
+            identity = uid_inventory._identity(uid_inventory._private(path))
+            _verify(path, receipt[kind], prior["uid"], prior["entries"] if kind == "inventory" else None)
+            verified[path] = identity
+
+        def unchanged():
+            if _pointer(latest) != before:
+                raise ValueError("latest inventory changed during retirement")
+            for path, identity in (current_files | verified).items():
+                if uid_inventory._identity(uid_inventory._private(path)) != identity:
+                    raise ValueError("inventory changed before retirement")
+
+        unchanged()  # Verify every surviving candidate before removing either.
+        removed = []
+        try:
+            for path in tuple(verified):
+                unchanged()
+                path.unlink()
+                removed.append(str(path))
+                del verified[path]
+        finally:
+            _sync_directory(directory)  # Also persist an already-absent retry.
+        return {"removed": removed, "absent": absent}
 
 
 def main():

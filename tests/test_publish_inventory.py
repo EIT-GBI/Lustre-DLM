@@ -1,4 +1,4 @@
-"""Owner-local publication commits one verified pair without retiring data."""
+"""Owner-local publication and opt-in verified prior-pair retirement."""
 
 import base64
 import fcntl
@@ -88,6 +88,250 @@ def publish(value, previous=None):
 
 def pointer_sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def prior_pair(tmp_path):
+    first = prepared(tmp_path)
+    latest = publish(first)
+    old = {key: Path(value) for key, value in json.loads(latest.read_bytes()).items()
+           if key in {"inventory", "parquet"}}
+    second = prepared(tmp_path, root=first.root, second=1)
+    publish(second, pointer_sha(latest))
+    return first, second, latest, old
+
+
+def retire(value, latest, **kwargs):
+    observed = kwargs["current_sha256"] if "current_sha256" in kwargs else pointer_sha(latest)
+    return publication.retire_verified(
+        value.root, value.receipt_path, value.reference,
+        current_sha256=observed,
+    )
+
+
+def test_explicit_retirement_removes_only_the_verified_prior_pair_and_retries(tmp_path):
+    first, _, latest, old = prior_pair(tmp_path)
+    current = json.loads(latest.read_bytes())
+    kept = [latest, *(Path(current[key]) for key in ("inventory", "parquet"))]
+    for path in (latest.parent / "lustre-unknown.jsonl", latest.parent / "active-plan.json",
+                 first.root / ".gbi" / "usage.sqlite3", first.root / "research.dat"):
+        path.write_bytes(b"unrelated and retained")
+        kept.append(path)
+    before = {path: path.read_bytes() for path in kept}
+    assert all(path.is_file() for path in old.values())
+    expected = [str(old[key]) for key in ("inventory", "parquet")]
+    assert retire(first, latest) == {"removed": expected, "absent": []}
+    assert all(not path.exists() for path in old.values())
+    assert retire(first, latest) == {"removed": [], "absent": expected}
+    assert all(path.read_bytes() == body for path, body in before.items())
+
+
+def test_partial_retirement_syncs_and_retry_verifies_the_surviving_file(tmp_path, monkeypatch):
+    first, _, latest, old = prior_pair(tmp_path)
+    before = latest.read_bytes()
+    unlink, sync = Path.unlink, publication._sync_directory
+    synced = []
+
+    def interrupted(path, *args, **kwargs):
+        if path == old["parquet"]:
+            raise OSError("synthetic second unlink failure")
+        return unlink(path, *args, **kwargs)
+
+    def tracked(path):
+        synced.append(path)
+        return sync(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupted)
+        patch.setattr(publication, "_sync_directory", tracked)
+        with pytest.raises(OSError, match="synthetic second unlink"):
+            retire(first, latest)
+    assert synced == [latest.parent]
+    assert not old["inventory"].exists() and old["parquet"].exists()
+    assert latest.read_bytes() == before
+    assert retire(first, latest) == {
+        "removed": [str(old["parquet"])], "absent": [str(old["inventory"])],
+    }
+
+
+def test_process_exit_during_retirement_releases_lock_and_retry_finishes(tmp_path):
+    first, _, latest, old = prior_pair(tmp_path)
+    before = latest.read_bytes()
+    worker = """
+import json
+import os
+import sys
+from pathlib import Path
+from pipelines import publish_inventory as publication
+unlink = Path.unlink
+def interrupted(path, *args, **kwargs):
+    unlink(path, *args, **kwargs)
+    os._exit(73)
+Path.unlink = interrupted
+publication.retire_verified(
+    sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), current_sha256=sys.argv[4]
+)
+"""
+    result = subprocess.run([
+        sys.executable, "-c", worker, str(first.root), str(first.receipt_path),
+        json.dumps(first.reference), pointer_sha(latest),
+    ], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=False)
+    assert result.returncode == 73, result.stderr
+    assert not old["inventory"].exists() and old["parquet"].exists()
+    assert latest.read_bytes() == before
+    assert retire(first, latest) == {
+        "removed": [str(old["parquet"])], "absent": [str(old["inventory"])],
+    }
+
+
+def test_retry_after_completed_unlinks_repeats_directory_sync(tmp_path, monkeypatch):
+    first, _, latest, old = prior_pair(tmp_path)
+    sync = publication._sync_directory
+
+    def interrupted(_path):
+        raise OSError("synthetic sync failure after both unlinks")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(publication, "_sync_directory", interrupted)
+        with pytest.raises(OSError, match="synthetic sync failure"):
+            retire(first, latest)
+    assert all(not path.exists() for path in old.values())
+    synced = []
+
+    def tracked(path):
+        synced.append(path)
+        return sync(path)
+
+    monkeypatch.setattr(publication, "_sync_directory", tracked)
+    assert retire(first, latest) == {
+        "removed": [], "absent": [str(old[key]) for key in ("inventory", "parquet")],
+    }
+    assert synced == [latest.parent]
+
+
+@pytest.mark.parametrize("change", ["bytes", "symlink", "broken_symlink", "hardlink", "shared"])
+def test_retirement_verifies_both_files_before_removing_either(tmp_path, change):
+    first, _, latest, old = prior_pair(tmp_path)
+    path = old["parquet"]
+    if change == "bytes":
+        body = path.read_bytes()
+        path.write_bytes(b"X" + body[1:])
+    elif change in {"symlink", "broken_symlink"}:
+        path.unlink()
+        path.symlink_to(first.parquet if change == "symlink" else tmp_path / "missing")
+    elif change == "hardlink":
+        os.link(path, tmp_path / "alias")
+    else:
+        path.chmod(0o644)
+    before = latest.read_bytes()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        retire(first, latest)
+    assert old["inventory"].read_bytes() == first.jsonl.read_bytes()
+    assert latest.read_bytes() == before
+    assert path.exists() or path.is_symlink()
+
+
+@pytest.mark.parametrize("change", ["reference", "key", "commitment", "uid", "root"])
+def test_retirement_refuses_unverified_or_foreign_history(tmp_path, change):
+    first, _, latest, old = prior_pair(tmp_path)
+    if change == "reference":
+        first.reference["sha256"] = publication._sha256(b"unrelated")
+    elif change == "key":
+        first.reference["key"] = first.reference["key"].replace("receipt.json", "other.json")
+    elif change == "commitment":
+        first.receipt["inventory_manifest_sha256"] = "b" * 64
+        body = inventory._encode(first.receipt)[:-1]
+        first.receipt_path.write_bytes(body)
+        first.reference.update(bytes=len(body), sha256=publication._sha256(body))
+    else:
+        if change == "uid":
+            first.receipt["uid"] += 1
+        else:
+            first.receipt["root"] += "/other"
+        save_receipt(first)
+    with pytest.raises(ValueError):
+        retire(first, latest)
+    assert all(path.exists() for path in old.values())
+
+
+@pytest.mark.parametrize("change", ["current", "same_time", "newer"])
+def test_retirement_refuses_current_or_not_strictly_older_snapshots(tmp_path, change):
+    first, second, latest, old = prior_pair(tmp_path)
+    if change == "current":
+        first = second
+    else:
+        first.receipt["snapshot_at"] = f"2026-12-17T00:00:0{1 if change == 'same_time' else 2}Z"
+        save_receipt(first)
+    with pytest.raises(ValueError, match="strictly older non-current"):
+        retire(first, latest)
+    assert all(path.exists() for path in old.values())
+
+
+@pytest.mark.parametrize("change", ["missing", "legacy", "commitment", "receipt", "pair", "outside"])
+def test_retirement_requires_a_valid_current_v3_pointer_and_pair(tmp_path, change):
+    first, _, latest, old = prior_pair(tmp_path)
+    value = json.loads(latest.read_bytes())
+    if change == "missing":
+        observed = pointer_sha(latest)
+        latest.unlink()
+    else:
+        if change == "legacy":
+            value = {"inventory": "legacy.jsonl"}
+        elif change == "commitment":
+            value["inventory_manifest_sha256"] = "b" * 64
+        elif change == "receipt":
+            del value["receipt"]
+        elif change == "pair":
+            Path(value["parquet"]).unlink()
+        else:
+            value["parquet"] = str(old["parquet"])
+        publication.run_usage.write_manifest(latest, value)
+        observed = pointer_sha(latest)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        retire(first, latest, current_sha256=observed)
+    assert all(path.exists() for path in old.values())
+
+
+@pytest.mark.parametrize("observed", [None, "wrong", "A" * 64, "0" * 64])
+def test_retirement_refuses_missing_invalid_or_stale_observation(tmp_path, observed):
+    first, _, latest, old = prior_pair(tmp_path)
+    with pytest.raises(ValueError):
+        retire(first, latest, current_sha256=observed)
+    assert all(path.exists() for path in old.values())
+
+
+@pytest.mark.parametrize("mode", [fcntl.LOCK_EX, fcntl.LOCK_SH])
+def test_retirement_honours_existing_writer_and_reader_locks(tmp_path, mode):
+    first, _, latest, old = prior_pair(tmp_path)
+    with (latest.parent / ".collection.lock").open("a+") as lock:
+        fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            retire(first, latest)
+    assert all(path.exists() for path in old.values())
+
+
+@pytest.mark.parametrize("change", ["pointer", "prior_inode", "current_inode"])
+def test_retirement_rechecks_pointer_and_all_file_identities_before_unlink(tmp_path, monkeypatch, change):
+    first, _, latest, old = prior_pair(tmp_path)
+    current = json.loads(latest.read_bytes())
+    verify = publication._verify
+
+    def changed(path, *args, **kwargs):
+        result = verify(path, *args, **kwargs)
+        if path == old["parquet"]:
+            if change == "pointer":
+                publication.run_usage.write_manifest(latest, {**current, "changed": True})
+            else:
+                target = old["inventory"] if change == "prior_inode" else Path(current["inventory"])
+                replacement = latest.parent / "replacement"
+                replacement.write_bytes(target.read_bytes())
+                replacement.chmod(0o600)
+                replacement.replace(target)
+        return result
+
+    monkeypatch.setattr(publication, "_verify", changed)
+    with pytest.raises(ValueError, match="changed"):
+        retire(first, latest)
+    assert all(path.exists() for path in old.values())
 
 
 def legacy_pointer(value, monkeypatch, *, partial=False, parquet=False):
