@@ -291,10 +291,17 @@ def steps(args):
         rank_hosts.extend(hosts[-extra:])
 
     first = hosts[0]
-    # The head shares up to three CPUs with the workers. Slurm lists the
-    # first host's CPU count first, e.g. "8(x2),4".
+    # The head shares up to three CPUs, within the job's per-task allocation.
+    # Slurm lists the first host's CPU count first, e.g. "8(x2),4".
+    per_task = os.environ.get("SLURM_CPUS_PER_TASK")
+    try:
+        limit = min(3, positive(per_task)) if per_task is not None else 3
+    except (ValueError, argparse.ArgumentTypeError) as error:
+        raise ScanError(
+            "SLURM_CPUS_PER_TASK must be a positive integer", 2
+        ) from error
     cpus = re.match(r"\d+", os.environ.get("SLURM_JOB_CPUS_PER_NODE", ""))
-    head_cpus = ["-c", str(min(3, int(cpus[0])))] if cpus else []
+    head_cpus = ["-c", str(min(limit, int(cpus[0])))] if cpus else []
     head_step = ["srun", "--overlap", "-N", "1", "-n", "1", *head_cpus, "-w", first]
     worker_step = [
         "srun", "--overlap", "--kill-on-bad-exit=1", "--distribution=arbitrary",

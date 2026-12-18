@@ -52,6 +52,10 @@ Inside a three-node Slurm allocation, this starts nine workers. The first
 node also hosts the head in an overlapping job step. Every node needs the
 checkout, venv and scan root at the same paths.
 
+The head requests up to three CPUs, capped by the first node's allocation and
+`SLURM_CPUS_PER_TASK` when set. An unset per-task value keeps the node-based cap;
+an invalid or nonpositive value is rejected before either Slurm step starts.
+
 ```sh
 ./stat_srun --prefix=/mnt/lustre/project --outfile=scan.jsonl \
     --workers-per-node=3 --threads=8

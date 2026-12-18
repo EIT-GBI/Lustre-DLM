@@ -7,8 +7,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+from pipelines import launch_stat
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -116,6 +119,7 @@ def site(tmp_path, monkeypatch):
 
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     monkeypatch.setenv("SLURM_JOB_NODELIST", "allocation")
+    monkeypatch.delenv("SLURM_CPUS_PER_TASK", raising=False)
     monkeypatch.setenv("LUSTRE_DLM_PYTHON", str(python))
     monkeypatch.setenv("FAKE_NODES", "127.0.0.1")
     monkeypatch.setenv("FAKE_LOG", str(tmp_path / "events"))
@@ -207,6 +211,44 @@ def test_one_selected_node_shares_both_steps(site, tmp_path, monkeypatch, multi)
         assert "--overlap" in args
         assert args[args.index("-w") + 1] == "node-a"
     assert steps["head"][steps["head"].index("-c") + 1] == ("3" if multi else "1")
+
+
+@pytest.mark.parametrize(("node_cpus", "task_cpus", "expected"), [
+    ("8", "2", "2"), ("8(x2)", "1", "1"), ("8", "4", "3"),
+    ("1", "2", "1"), ("8", None, "3"), (None, "2", None),
+])
+def test_head_cpus_fit_the_job_task_allocation(
+            site, tmp_path, monkeypatch, node_cpus, task_cpus, expected
+        ):
+    for name, value in (("SLURM_JOB_CPUS_PER_NODE", node_cpus),
+                        ("SLURM_CPUS_PER_TASK", task_cpus)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    result = run([*site, "--nodes=1", "--process=1"])
+    assert result.returncode == 0, result.stderr
+    steps = {row[1]: row[2] for row in events(tmp_path) if row[0] == "step"}
+    if expected is None:
+        assert "-c" not in steps["head"]
+    else:
+        assert steps["head"][steps["head"].index("-c") + 1] == expected
+    assert "-c" not in steps["worker"]
+
+
+@pytest.mark.parametrize("task_cpus", ["", "invalid", "0", "-1", "2.5"])
+def test_invalid_task_cpus_start_no_steps(site, tmp_path, monkeypatch, task_cpus):
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", task_cpus)
+    result = run(site)
+    assert result.returncode == 2
+    assert "SLURM_CPUS_PER_TASK must be a positive integer" in result.stderr
+    assert not events(tmp_path)
+
+
+def test_local_steps_ignore_slurm_task_cpus(monkeypatch):
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "invalid")
+    args = SimpleNamespace(slurm=False, process=2)
+    assert launch_stat.steps(args) == ([], [], "127.0.0.1", 2)
 
 
 @pytest.mark.parametrize(("options", "message"), [
