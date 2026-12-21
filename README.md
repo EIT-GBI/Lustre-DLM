@@ -102,12 +102,14 @@ parent's total but has no separate folder row.
 | --- | --- |
 | All selected rows are valid and accessible | `complete` |
 | A directory has code 13 and valid metadata | `partial`. The directory counts, its descendants are unknown, and `unreadable_directories` counts such directories. |
+| A nested directory in a verified partial personal capture has code 1 (`EPERM`) and full stat metadata | `partial` with the same accounting as code 13. Other inputs still reject code 1. |
 | Another failed row, missing size, invalid path, invalid timestamp, or changing input | Publication fails. Readers keep the previous report. |
 
 ### How publication works
 
-1. DuckDB selects the root and paths below its slash boundary. It validates
-   the rows and groups them by immediate parent in temporary Parquet.
+1. DuckDB selects the root and paths below its slash boundary. It checks
+   row validity, unreadable counts and byte totals in one pass, then groups
+   entries by immediate parent in temporary Parquet.
 2. The publisher assigns each known directory's metadata to that directory,
    then adds subtree totals from children to parents. The root totals must
    match the selected inventory before the folder index is built.
@@ -337,6 +339,11 @@ The explicit Python helper `pipelines.usage_capture.publish_captured_usage`
 feeds a completed personal-root capture into the existing SQLite usage writer.
 This preserves the directory view used by `gbi data usage`, including visible
 entries owned by collaborators and partial coverage for inaccessible folders.
+If opening a nested directory returned `EPERM` after a successful stat, the
+helper keeps the original error in the capture and counts the directory once.
+The denied entry cannot become a lifecycle file. An `EPERM` at the root or
+without full metadata, or a mismatch with the recorded coverage, leaves the
+previous report in place.
 The normal scan runner and UID-pair publisher have separate invocation paths.
 
 ```python
