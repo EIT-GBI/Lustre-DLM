@@ -153,23 +153,31 @@ def duckdb_memory_limit():
     return f"{max(512, job_mib * 2 // 5)}MB"
 
 
-def validate_rows(source):
+def validate_rows(source, *, capture_root=None):
     """Reject invalid rows and return entry, byte and unreadable-directory counts."""
     print("usage: validating completed inventory", file=sys.stderr, flush=True)
-    unreadable = source.execute(
-        f"SELECT count(*) FROM selected WHERE code = {errno.EACCES}"
-    ).fetchone()[0]
-    invalid = source.execute(f"""
-        SELECT count(*) FROM selected WHERE code IS NULL OR code NOT IN (0, {errno.EACCES})
-            OR st_size IS NULL OR st_size < 0
-            OR contains(path, '//') OR contains(path, '/./') OR contains(path, '/../')
-            OR ends_with(path, '/.') OR ends_with(path, '/..') OR ends_with(path, '/')
-    """).fetchone()[0]
+    allowed = f"code IN (0, {errno.EACCES})"
+    params = {}
+    if capture_root is not None:
+        # Opening a nested directory can fail with EPERM after a successful stat.
+        params["root"] = capture_root
+        allowed += f""" OR (
+            code = {errno.EPERM} AND path <> $root
+            AND st_mode BETWEEN {stat.S_IFDIR} AND {stat.S_IFDIR | 0o7777}
+            AND st_uid >= 0 AND st_gid >= 0 AND st_nlink > 0 AND st_ino > 0
+            AND st_atime_ns IS NOT NULL AND st_mtime_ns IS NOT NULL
+            AND st_ctime_ns IS NOT NULL
+        )"""
+    count, total, unreadable, invalid = source.execute(f"""
+        SELECT count(*), sum(st_size), count(*) FILTER (WHERE code <> 0),
+            count(*) FILTER (WHERE ({allowed}) IS NOT TRUE
+                OR st_size IS NULL OR st_size < 0
+                OR contains(path, '//') OR contains(path, '/./') OR contains(path, '/../')
+                OR ends_with(path, '/.') OR ends_with(path, '/..') OR ends_with(path, '/'))
+        FROM selected
+    """, params).fetchone()
     if invalid:
         raise ValueError(f"selected inventory has {invalid} failed or invalid entries")
-    count, total = source.execute(
-        "SELECT count(*), sum(st_size) FROM selected"
-    ).fetchone()
     if not count:
         raise ValueError("inventory contains no entries for the selected root")
     return count, int(total), unreadable
@@ -342,7 +350,8 @@ def aggregate(
             "(path = ? OR starts_with(path, ?)) LIMIT 1", [root, root + "/"],
         ).fetchone():
             raise ValueError("root inventory contains an unrelated path")
-        count, total, unreadable = validate_rows(source)
+        capture_root = root if strict_root and personal and not per_root else None
+        count, total, unreadable = validate_rows(source, capture_root=capture_root)
         if per_root or strict_root:
             roots = source.execute("SELECT st_mode FROM selected WHERE path = ?", [root]).fetchmany(2)
             if len(roots) != 1 or roots[0][0] is None or not stat.S_ISDIR(roots[0][0]):
