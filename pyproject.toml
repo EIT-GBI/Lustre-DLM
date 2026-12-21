@@ -1,6 +1,6 @@
 [project]
 name = "luster-dlm"
-version = "0.2.18"
+version = "0.2.19"
 description = "Data Life Cycle management for Lustre and FSS"
 readme = "README.md"
 requires-python = ">=3.14"
