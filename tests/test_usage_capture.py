@@ -97,16 +97,89 @@ def test_mixed_visible_uids_share_the_existing_directory_totals(captured):
     assert not list(captured.root.rglob("*.jsonl"))
 
 
-def test_foreign_owned_denied_directory_keeps_partial_coverage(captured):
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EPERM], ids=["eacces", "eperm"])
+def test_foreign_owned_denied_directory_keeps_partial_coverage(captured, code):
     captured.rows.append(dict(captured.rows[2], path=str(captured.root / "denied"),
-                              st_mode=stat.S_IFDIR | 0o700, code=errno.EACCES))
+                              st_mode=stat.S_IFDIR | 0o700, code=code))
     captured.capture["status"] = "partial"
     rewrite(captured)
+    source_bytes = captured.source.read_bytes()
+    descriptor = copy.deepcopy(captured.capture)
     completion = json.loads(refresh(captured).read_bytes())
     assert completion["report_status"] == "partial"
     assert completion["report_unreadable_directories"] == "1"
     assert (completion["report_entries"], completion["report_apparent_bytes"]) == ("4", "28")
     assert metadata(captured)["complete_input"] == "false"
+    with closing(sqlite3.connect(captured.output)) as db:
+        assert db.execute("SELECT path FROM lifecycle_files").fetchall() == [
+            (str(captured.root / "owned"),),
+        ]
+    assert captured.source.read_bytes() == source_bytes
+    assert json.loads(source_bytes.splitlines()[-1])["code"] == code
+    assert captured.capture == descriptor
+
+
+@pytest.mark.parametrize("invalid", [
+    "regular", "root", "coverage", "outside", "eio", "negative-size",
+    "malformed-stat",
+])
+def test_invalid_denied_capture_keeps_the_previous_report(captured, invalid):
+    result = refresh(captured)
+    previous = captured.output.read_bytes(), result.read_bytes()
+    denied = captured.rows[0 if invalid == "root" else -1]
+    denied.update(st_mode=stat.S_IFDIR | 0o700, code=errno.EPERM)
+    captured.capture["status"] = "partial"
+    if invalid == "regular":
+        denied["st_mode"] = stat.S_IFREG | 0o600
+    elif invalid == "coverage":
+        captured.capture["status"] = "complete"
+    elif invalid == "outside":
+        denied["path"] = str(captured.root.parent / "another-owner" / "denied")
+    elif invalid == "eio":
+        denied["code"] = errno.EIO
+    elif invalid == "negative-size":
+        denied["st_size"] = -1
+    elif invalid == "malformed-stat":
+        denied["st_ino"] = "not-an-inode"
+    rewrite(captured)
+    with pytest.raises(ValueError, match="publication failed"):
+        refresh(captured)
+    assert (captured.output.read_bytes(), result.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("field", [
+    "st_size", "st_mode", "st_uid", "st_gid", "st_nlink", "st_ino",
+    "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+])
+def test_denied_directory_requires_every_stat_field(captured, field):
+    result = refresh(captured)
+    previous = captured.output.read_bytes(), result.read_bytes()
+    denied = captured.rows[-1]
+    denied.update(st_mode=stat.S_IFDIR | 0o700, code=errno.EPERM)
+    del denied[field]
+    captured.capture["status"] = "partial"
+    rewrite(captured)
+    with pytest.raises(ValueError, match="publication failed"):
+        refresh(captured)
+    assert (captured.output.read_bytes(), result.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("personal,strict_root,per_root", [
+    (True, False, False), (True, False, True),
+    (False, False, True), (False, True, True),
+])
+def test_denied_directory_is_not_accepted_outside_strict_personal_capture(
+            captured, tmp_path, personal, strict_root, per_root,
+        ):
+    captured.rows[-1].update(st_mode=stat.S_IFDIR | 0o700, code=errno.EPERM)
+    rewrite(captured)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(usage.SCHEMA)
+        with pytest.raises(ValueError):
+            usage.aggregate(
+                db, [captured.source], str(captured.root), str(tmp_path), usage.EPOCH,
+                personal=personal, strict_root=strict_root, per_root=per_root,
+            )
 
 
 @pytest.mark.parametrize("invalid", ["error", "size", "outside", "missing-root", "duplicate-root", "coverage"])
