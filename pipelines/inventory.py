@@ -64,9 +64,9 @@ def _encode(record):
     ).encode("ascii") + b"\n"
 
 
-def _fingerprint(total, record):
+def _fingerprint(total, encoded):
     # Sum row digests modulo 2^256: order independent, duplicates counted.
-    digest = hashlib.sha256(_encode(record)).digest()
+    digest = hashlib.sha256(encoded).digest()
     return (total + int.from_bytes(digest)) % 2**256
 
 
@@ -124,8 +124,9 @@ def write_pair(source, inventory, parquet, source_root=None):
             with os.fdopen(fd, "wb") as target, enriched.open("rb") as rows:
                 for line in rows:
                     record = dict.fromkeys(schema) | _read(line)
-                    target.write(_encode(record))
-                    expected = _fingerprint(expected, record)
+                    encoded = _encode(record)
+                    target.write(encoded)
+                    expected = _fingerprint(expected, encoded)
                 target.flush()
                 os.fsync(target.fileno())
 
@@ -155,7 +156,8 @@ def write_pair(source, inventory, parquet, source_root=None):
                         for index in json_fields:
                             if values[index] is not None:
                                 values[index] = json.loads(values[index])
-                        actual = _fingerprint(actual, dict(zip(names, values)))
+                        encoded = _encode(dict(zip(names, values)))
+                        actual = _fingerprint(actual, encoded)
                         actual_count += 1
                 if (actual_count, actual) != (count, expected):
                     raise ValueError("Parquet changed inventory records or values")

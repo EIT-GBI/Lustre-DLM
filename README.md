@@ -219,8 +219,10 @@ node-local scratch for normalization and sort spills. Temporary files are
 removed on success or failure. It compares the completed Parquet's record
 count and order-independent SHA-256 row multiset with the enriched JSONL,
 including duplicates, before copying the closed Parquet to a private 0600
-destination. A later report-publication failure removes both new files and
-retains the previous pair, manifest and report.
+destination. The writer hashes the same bytes it writes to JSONL. It reads
+each Parquet row back and encodes it independently for comparison. A later
+report-publication failure removes both new files and retains the previous
+pair, manifest and report.
 
 This single-root mode only converts formats: a per-root file can contain mixed
 UIDs and is not labelled as a completed per-UID schema-3 manifest. The existing Slurm
