@@ -156,7 +156,8 @@ def write_pair(source, inventory, parquet, source_root=None):
                         for index in json_fields:
                             if values[index] is not None:
                                 values[index] = json.loads(values[index])
-                        actual = _fingerprint(actual, _encode(dict(zip(names, values))))
+                        encoded = _encode(dict(zip(names, values)))
+                        actual = _fingerprint(actual, encoded)
                         actual_count += 1
                 if (actual_count, actual) != (count, expected):
                     raise ValueError("Parquet changed inventory records or values")
